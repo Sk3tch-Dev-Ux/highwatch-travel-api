@@ -871,9 +871,10 @@ export class TravelStore {
     await this.c.members.deleteOne({ _id: server, network: id });
     return this.network(id);
   }
-  async characters(id, { q = '', limit = 100 } = {}) {
+  async characters(id, { q = '', limit = 100, home = '' } = {}) {
     await this.netOrFail(id);
     const filter = { network: id };
+    if (home) filter.home = home;
     const needle = str(q).replace(/[^A-Za-z0-9 _-]/g, '');
     if (needle) filter.$or = [{ steamId: { $regex: needle } }, { name: { $regex: needle, $options: 'i' } }];
     return { characters: (await this.c.characters.find(filter).sort({ updatedAt: -1 }).limit(limit).toArray()).map(c => ({ steamId: c.steamId, name: c.name, state: c.state, home: c.home, transfer: c.transfer, updatedAt: iso(c.updatedAt) })) };
@@ -1020,17 +1021,27 @@ export class TravelStore {
 
   // --- in-game admin --------------------------------------------------------------------------------
   // The admin panel of a member server. The game server has checked `staff` against its own admin list; the network
-  // must have inGameAdmin on. Routes may only be changed when they start or end on the calling server. Every change
-  // goes to the audit collection with the staff member and the server.
+  // must have inGameAdmin on. Everything is limited to what is the calling server's own, so one leaked server key
+  // cannot act on the rest of the network: routes that start or end on it, its own open or closed state, and the
+  // characters whose home it is. The start server is a network setting and only the owner sets it. `staff` is only
+  // what the game server says, so the audit and the ledger record the calling server's id beside it.
   async admin(server, p) {
     const m = await this.membership(server.id);
     const net = await this.c.networks.findOne({ _id: m.network });
     if (net?.settings?.inGameAdmin !== true) throw failure(409, 'In-game admin is off for this network. The network owner turns it on with travel-admin network admin <network> on.', 'adminOff');
     const staffId = str(p?.staff?.steamId), staffName = clean(p?.staff?.name, 64);
     if (!STEAM64.test(staffId)) throw refuse(400, 'Name the staff member (Steam64).', 'invalid', 'staff');
-    const actor = `${staffName || staffId} on ${(await this.serverView(m)).name}`;
+    const actor = `${staffName || staffId} on ${(await this.serverView(m)).name} (${server.id})`;
     const id = m.network;
-    const audit = async (action, detail) => this.c.audit.insertOne({ _id: await this.next('audit'), network: id, server: server.id, staffId, staffName, action, detail, at: this.now() });
+    const audit = async (action, detail) => this.c.audit.insertOne({ _id: await this.next('audit'), network: id, server: server.id, staffId, staffName, staffFrom: server.id, action, detail, at: this.now() }, this.w(null));
+    // A character this server may act on: it lives here.
+    const ownCharacter = async steamId => {
+      if (!STEAM64.test(str(steamId))) throw refuse(400, 'Invalid Steam64.', 'invalid', 'steamId');
+      const c = await this.character(id, steamId);
+      if (!c) throw failure(404, 'The network has never seen this character.', 'unknownCharacter');
+      if (c.home !== server.id) throw failure(409, 'This character lives on another server. Act on it from there.', 'notYours');
+      return c;
+    };
     const ownRoute = async routeId => {
       const r = await this.route(id, str(routeId));
       if (!r) throw failure(404, 'Unknown route.', 'unknownRoute');
@@ -1061,29 +1072,28 @@ export class TravelStore {
     if (action === 'member.open') {
       const mem = await this.c.members.findOne({ _id: str(p?.server), network: id });
       if (!mem) throw failure(404, 'That server is not in this network.', 'unknownServer');
+      if (mem._id !== server.id) throw failure(409, 'Open or close only this server from here. Each server opens and closes itself.', 'notYours');
       await this.c.members.updateOne({ _id: mem._id }, { $set: { open: p?.open === true } });
       await audit('member.open', { server: mem._id, open: p?.open === true });
       return { servers: (await this.network(id)).servers };
     }
-    if (action === 'network.startServer') {
-      const out = await this.settings(id, { startServer: str(p?.server) });
-      await audit('network.startServer', { server: str(p?.server) });
-      return { network: out.network };
-    }
-    if (action === 'characters') return { characters: (await this.characters(id, { q: str(p?.q), limit: Math.min(100, Number(p?.limit) || 50) })).characters };
+    if (action === 'network.startServer') throw failure(409, 'Only the network owner sets the start server (travel-admin network start-server).', 'notYours');
+    if (action === 'characters') return { characters: (await this.characters(id, { q: str(p?.q), limit: Math.min(100, Number(p?.limit) || 50), home: server.id })).characters };
     if (action === 'character') {
-      if (!STEAM64.test(str(p?.steamId))) throw refuse(400, 'Invalid Steam64.', 'invalid', 'steamId');
-      const c = await this.character(id, p.steamId);
-      if (!c) throw failure(404, 'The network has never seen this character.', 'unknownCharacter');
+      const c = await ownCharacter(p?.steamId);
       const h = await this.history(id, p.steamId);
       return { character: { steamId: c.steamId, name: c.name, state: c.state, home: c.home, transfer: c.transfer, updatedAt: iso(c.updatedAt) }, trips: h.transfers.slice(0, 10), held: h.held.slice(0, 50).map(({ vehicle, group, ...x }) => x) };
     }
     if (action === 'character.hold' || action === 'character.release') {
+      await ownCharacter(p?.steamId);
+      // A release keeps the character here; moving it to another server is a send.
+      if (str(p?.home) && p.home !== server.id) throw failure(409, 'Release a character here. To move it to another server, send it.', 'notYours');
       const out = await this.setState(id, str(p?.steamId), { state: action === 'character.hold' ? 'held' : 'home', home: str(p?.home) }, actor);
       await audit(action, { steamId: str(p?.steamId), home: out.home });
       return { character: out };
     }
     if (action === 'send') {
+      await ownCharacter(p?.steamId);
       const out = await this.send(id, str(p?.steamId), str(p?.to), actor);
       await audit('send', { steamId: str(p?.steamId), to: str(p?.to) });
       return out;
@@ -1096,7 +1106,7 @@ export class TravelStore {
     const filter = { network: id };
     if (server) filter.server = str(server);
     if (staff) filter.$or = [{ staffId: str(staff) }, { staffName: str(staff) }];
-    return (await this.c.audit.find(filter).sort({ _id: -1 }).limit(Math.min(500, limit)).toArray()).map(a => ({ id: a._id, server: a.server, staffId: a.staffId, staffName: a.staffName, action: a.action, detail: a.detail, at: iso(a.at) }));
+    return (await this.c.audit.find(filter).sort({ _id: -1 }).limit(Math.min(500, limit)).toArray()).map(a => ({ id: a._id, server: a.server, staffId: a.staffId, staffName: a.staffName, staffFrom: a.staffFrom ?? '', action: a.action, detail: a.detail, at: iso(a.at) }));
   }
   async saveRoute(id, p) {
     await this.netOrFail(id);

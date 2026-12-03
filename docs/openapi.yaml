@@ -912,6 +912,7 @@ components:
         server: { type: string }
         staffId: { type: string }
         staffName: { type: string }
+        staffFrom: { type: string, description: 'The game server whose staff list vouched for staffId and staffName (the same as server); empty for an owner change.' }
         action: { type: string }
         detail: { type: object }
         at: { type: string }

@@ -48,7 +48,8 @@ function board(rows) {
     h('tbody', {}, rows.map(a => h('tr', {},
       h('td', { class: 'hide-sm' }, h('span', { text: when(a.at) }), h('span', { class: 'sub', text: ago(a.at) })),
       h('td', {}, h('span', { text: a.staffName || 'Unnamed' }), h('span', { class: 'sub mono', text: a.staffId })),
-      h('td', { text: serverName(a.server) }),
+      // An empty server is the owner (the API, the console, travel-admin); a game server's staff name is what it said.
+      h('td', { text: a.server ? serverName(a.server) : 'Owner' }),
       h('td', { class: 'wide' }, change(a)))))));
 }
 
@@ -63,6 +64,7 @@ function change(a) {
     case 'character.hold': return h('span', {}, 'Held ', who(d.steamId));
     case 'character.release': return h('span', {}, 'Released ', who(d.steamId), ` to ${serverName(d.home)}`);
     case 'send': return h('span', {}, 'Sent ', who(d.steamId), ` to ${serverName(d.to)}`);
+    case 'transfer.settle': return h('span', {}, 'Settled the trip of ', who(d.steamId), ` to its ${d.to === 'source' ? 'source' : 'destination'}, ${serverName(d.home)}: ${d.reason ?? ''}`);
     default: return h('span', {}, icon('alert'), ` ${a.action}`);
   }
 }

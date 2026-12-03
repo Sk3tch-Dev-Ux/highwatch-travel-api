@@ -77,12 +77,16 @@ and character changes name them in the ledger.
 | `overview` | | network, servers (with each one's mod `version`), routes, `me` (the calling server) |
 | `route.save` | route (the owner route body; `id` to update) | routes. The route must start or end on the calling server (`notYours`). |
 | `route.remove` | routeId | routes. Same rule. |
-| `member.open` | server, open | servers |
-| `network.startServer` | server ("" for any) | network |
-| `characters` | q, limit | characters |
-| `character` | steamId | character, its last 10 trips, held luggage |
-| `character.hold`, `character.release` | steamId, home (release only, optional) | character |
-| `send` | steamId, to | queuedOn |
+| `member.open` | server, open | servers. Only the calling server itself (`notYours` for another). |
+| `network.startServer` | server | refused (`notYours`) from API 1.5.0: the start server is a network setting the owner sets. |
+| `characters` | q, limit | characters whose home is the calling server |
+| `character` | steamId | character, its last 10 trips, held luggage. Only a character whose home is the calling server (`notYours`). |
+| `character.hold`, `character.release` | steamId, home (release only, optional, the calling server) | character. Same rule; a release onto another server is refused (send it instead). |
+| `send` | steamId, to | queuedOn. Same rule. |
+
+From API 1.5.0 every action is limited to what is the calling server's own, so one leaked server key cannot hold,
+send, or close the rest of the network. The `staff` a game server names is what its own admin list vouched for; the
+audit keeps the calling server's id beside it (`staffFrom`), and the ledger reason names the server's id.
 
 ### Timing the mod relies on
 
