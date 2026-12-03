@@ -84,7 +84,8 @@ export const ROUTES = [
 
   mod('/travel/beat', ({ store }, srv, p) => store.beat(srv, p), { max: 65536 }),
   mod('/travel/inbox', ({ store }, srv, p) => store.inbox(srv, p), { serial: false }),
-  mod('/travel/ledger', ({ store }, srv, p) => store.ledgerOf(srv, p)),
+  // One character's row. A read of one document, so it does not wait in the write queue.
+  mod('/travel/ledger', ({ store }, srv, p) => store.ledgerOf(srv, p), { serial: false }),
   mod('/travel/quote', ({ store }, srv, p) => store.quote(srv, p)),
   mod('/travel/home', ({ store }, srv, p) => store.claimHome(srv, p)),
   mod('/travel/chat', ({ store }, srv, p) => store.chat(srv, p)),
@@ -94,6 +95,8 @@ export const ROUTES = [
   mod('/travel/transfers/{transfer}/cancel', ({ store, params }, srv) => store.cancel(srv, params.transfer)),
   mod('/travel/transfers/{transfer}/reclaim', ({ store, params }, srv) => store.reclaim(srv, params.transfer)),
   mod('/travel/transfers/{transfer}/land', ({ store, params }, srv, p) => store.land(srv, params.transfer, p)),
+  mod('/travel/transfers/{transfer}/kept', ({ store, params }, srv) => store.kept(srv, params.transfer), { serial: false }),
+  mod('/travel/transfers/{transfer}/rebuild', ({ store, params }, srv, p) => store.rebuild(srv, params.transfer, p)),
   mod('/travel/groups', ({ store }, srv, p) => store.reserveGroup(srv, p)),
   mod('/travel/groups/{group}/cancel', ({ store, params }, srv) => store.cancelGroup(srv, params.group)),
   mod('/travel/admin', ({ store }, srv, p) => store.admin(srv, p)),
@@ -136,7 +139,7 @@ export async function createApi(config, { now = Date.now, log = console.error, c
   const client = given ?? new MongoClient(config.mongoUrl, { serverSelectionTimeoutMS: 10000, appName: 'highwatch-travel-api' });
   if (!given) await client.connect();
   const db = client.db(config.dbName);
-  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto' }).init();
+  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto', ...(Number.isFinite(config.keepLandedMs) ? { keepLandedMs: config.keepLandedMs } : {}) }).init();
   const consoleOn = config.console !== false;
   const logLine = fields => log(JSON.stringify({ at: iso(Date.now()), ...fields }));
 

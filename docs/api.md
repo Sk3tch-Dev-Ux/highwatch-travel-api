@@ -18,7 +18,7 @@ always has.
 |---|---|---|
 | `POST /travel/beat` | players `[{steamId, name}]`, maxPlayers, world, terje, version | the network, its servers, everyone online, its routes |
 | `POST /travel/inbox` | after, ledgerAfter (-1 asks for the whole ledger), wait (ms, at most 20000), seen (transfer ids already held) | arrivals, returns, queue (chat, send), ledger changes, cursors |
-| `POST /travel/ledger` | steamId | where the character lives: state, home, transfer |
+| `POST /travel/ledger` | steamId | where the character lives: state, home, transfer. One read, outside the write queue, so it is cheap to ask before acting on a `claimed` answer or a mirror that may be stale. |
 | `POST /travel/quote` | steamId | seconds left on each route's cooldown from this server |
 | `POST /travel/home` | steamId, name | claims a never-seen character for this server (or `startServer`) |
 | `POST /travel/chat` | steamId, name, text | queues the line for every other server in the network |
@@ -29,6 +29,8 @@ always has.
 | `POST /travel/transfers/:id/reclaim` | | after the transit time: the source's own download path |
 | `POST /travel/transfers/:id/land` | length, as (`return` for the source), held (classes not built) | **the one claim** |
 | `GET /travel/snapshot/:id/:token` | | the snapshot text. The token is one-time per side; no key in the URL. |
+| `POST /travel/transfers/:id/kept` | | crash repair, API 1.5.0: the kept copy of a settled trip, for the server that won its claim only. Answers transferId, steamId, state (`landed` or `returned`), home, path (a GET for the snapshot text), length, sha256, expiresAt (when the copy goes). Refusals `notLanded`, `notYours` (with `who`, the winner), `gone`. |
+| `POST /travel/transfers/:id/rebuild` | attempt (8 to 64 letters, digits, `_` or `-`) | crash repair, API 1.5.0: records the one repair build from the kept copy. The first call and any repeat with the same attempt answer ok with transferId, steamId, state, home; another attempt answers `rebuilt` (with `who`). Build only on ok. |
 | `POST /travel/groups` | members `[{steamId, name}]` (1 to 4), to, route (optional), vehicle (bool) | a party trip: group, transfers `[{steamId, transferId}]`, vehicleTransferId and vehicleId when vehicle, partChars, partsMax. A refusal names the member in `who` and reserves nothing. From mod 0.6.0, on both ends. |
 | `POST /travel/groups/:group/cancel` | | calls the party trip off, committed members too, and puts their characters back home. Refused (`departed`) once the group is ready. |
 | `POST /travel/admin` | staff `{steamId, name}`, action, and the action's fields | the in-game admin panel (see below). Only with the network's `inGameAdmin` on. |
@@ -36,7 +38,12 @@ always has.
 Refusal codes: `notMember`, `notHome`, `transit`, `held`, `offline`, `closed`, `full`, `terje`, `lapsed`,
 `parts`, `length`, `claimed`, `notExpired`, `startServer`, `unknownServer`, `unknownRoute`, `routeClosed`,
 `cooldown`, `snapshot`, `upgrade`, `notReady`, `departed`, `noVehicles`, `adminOff`, `notYours`, `unknownAction`,
-`unknownCharacter`, `routes`, `vehicleOnly`. A refusal may name a party member in `who`.
+`unknownCharacter`, `routes`, `vehicleOnly`, and from 1.5.0 `notLanded`, `gone`, `rebuilt`. A refusal may name a party
+member in `who`.
+
+The answers keep the keys the mod's answer classes have (`hw_travel_wire.c`): the mod reads each answer into a
+fixed class and must never meet an unknown key. The routes added in 1.5.0 answer only keys `HwTravelStepReply`
+already has. A mod that calls them must read a 404 as an API older than 1.5.0.
 
 A `claimed` refusal of `land` names in `who` the server that settled the transfer, for a character and for a
 vehicle, on every answer, a retry too. A server whose first claim answer was lost asks again and reads `who`: its own
@@ -86,6 +93,7 @@ and character changes name them in the ledger.
 | A server whose last beat is older than this is offline | 90 seconds |
 | An empty inbox is held at most | 20 seconds (the mod asks for 8: DayZ's RestApi times reads out at 10) |
 | Queued chat and sends are kept | 1 hour |
+| A settled trip's snapshot is kept for the winner of its claim (`kept`) | 24 hours (`TRAVEL_KEEP_LANDED_HOURS`, 0 to 168; 0 deletes it at land) |
 
 ## The owner: `/v1/...`
 

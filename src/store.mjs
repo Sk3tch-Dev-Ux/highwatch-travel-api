@@ -67,6 +67,8 @@ export const RECONCILE_GRACE_MS = 30000;
 const RECONCILE_LOOKBACK_MS = 24 * 3600000;
 const RECONCILE_BATCH = 2000;
 const REASON_CHARS = 200;
+// A landed trip's snapshot is kept this long for the server that won the claim, for crash repair (`kept`).
+export const KEEP_LANDED_MS = 24 * 3600000;
 
 const str = v => typeof v === 'string' ? v : '';
 const iso = v => v === null || v === undefined ? '' : new Date(v).toISOString();
@@ -91,8 +93,9 @@ const charId = (network, steamId) => `${network}:${steamId}`;
 export class TravelStore {
   // `transactions`: 'auto' uses them when MongoDB can (a replica set or mongos); false never does (tests of the
   // standalone path). `client` is the MongoClient a transaction's session comes from.
-  constructor(db, { now = Date.now, client = null, transactions = 'auto' } = {}) {
+  constructor(db, { now = Date.now, client = null, transactions = 'auto', keepLandedMs = KEEP_LANDED_MS } = {}) {
     this.db = db; this.now = now;
+    this.keepLandedMs = keepLandedMs;
     this.client = client ?? db?.client ?? null;
     this.wantTransactions = transactions;
     this.transactions = false;
@@ -168,6 +171,7 @@ export class TravelStore {
       c.transfers.createIndex({ fromServer: 1, state: 1, expiresAt: 1 }),
       c.transfers.createIndex({ state: 1, expiresAt: 1 }),
       c.transfers.createIndex({ group: 1 }, { partialFilterExpression: { group: { $type: 'string' } } }),
+      c.transfers.createIndex({ keptUntil: 1 }, { partialFilterExpression: { keptUntil: { $type: 'number' } } }),
       c.parts.createIndex({ transfer: 1, n: 1 }, { unique: true }),
       c.queue.createIndex({ server: 1, _id: 1 }),
       c.queue.createIndex({ at: 1 }),
@@ -314,6 +318,7 @@ export class TravelStore {
       await this.atomic(async tx => { if (await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' }, tx)) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); });
     }
     await this.c.queue.deleteMany({ at: { $lt: now - QUEUE_KEEP_MS } });
+    await this.pruneKept();
   }
   wake(server) { const set = this.waiters.get(server); if (!set) return; this.waiters.delete(server); for (const r of set) r(); }
   async enqueue(server, kind, body) { const seq = await this.next('queue'); await this.c.queue.insertOne({ _id: seq, server, kind, body, at: this.now() }); this.wake(server); }
@@ -678,10 +683,54 @@ export class TravelStore {
   // source's once the transfer is past its time. Answers the snapshot text exactly as committed.
   async snapshot(id, tok) {
     const t = await this.transfer(id);
-    if (!TOKEN.test(str(tok)) || t.state !== 'committed') throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
+    if (!TOKEN.test(str(tok))) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
+    // A settled trip's kept copy, by the token only `kept` hands to the server that won the claim.
+    if (this.keptLive(t)) { if (tok === t.keepToken) return this.joined(t._id); throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot'); }
+    if (t.state !== 'committed') throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
     const dest = tok === t.destToken, back = tok === t.backToken && t.expiresAt < this.now();
     if (!dest && !back) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
     return this.joined(t._id);
+  }
+
+  // --- crash repair: the kept copy of a landed snapshot -----------------------------------------------------------
+  // A land keeps its snapshot for keepLandedMs (a day by default) instead of deleting it. Only the server that won the
+  // claim can read it, and only to repair an arrival a crash lost before the game saved it. The answer keys are the
+  // ones HwTravelStepReply already has, so a mod reads them with the class it has.
+  keepFields() { return this.keepLandedMs > 0 ? { keptUntil: this.now() + this.keepLandedMs, keepToken: token() } : {}; }
+  keptLive(t) { return (t.state === 'landed' || t.state === 'returned') && Number.isFinite(t.keptUntil) && t.keptUntil > this.now() && TOKEN.test(str(t.keepToken)); }
+  async keptFor(server, id) {
+    const t = await this.transfer(id);
+    if (t.state === 'reserved' || t.state === 'committed') throw failure(409, 'This trip has not landed yet.', 'notLanded');
+    if (t.settledBy !== server.id) throw failure(409, 'Another server won this claim; only it may read the kept copy.', 'notYours', t.settledBy ?? '');
+    if (!this.keptLive(t)) throw failure(409, 'The kept copy of this trip is gone.', 'gone');
+    return t;
+  }
+  // POST /travel/transfers/:id/kept: where to download the kept copy (GET path), its length and sha256.
+  async kept(server, id) {
+    const t = await this.keptFor(server, id);
+    return { transferId: t._id, steamId: t.steamId, state: t.state, home: t.settledBy, path: `/travel/snapshot/${t._id}/${t.keepToken}`, length: t.length, sha256: t.sha256, expiresAt: iso(t.keptUntil) };
+  }
+  // POST /travel/transfers/:id/rebuild {attempt}: the one repair build of a kept copy, recorded once. The same attempt
+  // id answers ok again (a lost answer is safe to repeat); another one answers `rebuilt`, so a crash loop never builds a
+  // character twice.
+  async rebuild(server, id, p) {
+    const attempt = str(p?.attempt);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(attempt)) throw refuse(400, 'Give an attempt id: 8 to 64 letters, digits, _ or -.', 'invalid', 'attempt');
+    const t = await this.keptFor(server, id);
+    const r = await this.c.transfers.updateOne({ _id: t._id, settledBy: server.id, rebuiltAt: null }, { $set: { rebuiltAt: this.now(), rebuildAttempt: attempt } }, this.w(null));
+    if (!r.modifiedCount) {
+      const now = await this.transfer(id);
+      if (now.rebuildAttempt !== attempt) throw failure(409, 'This trip was already rebuilt once from its kept copy.', 'rebuilt', now.settledBy ?? '');
+    }
+    return { transferId: t._id, steamId: t.steamId, state: t.state, home: t.settledBy };
+  }
+  // Deletes kept copies past their time. Runs with the sweep.
+  async pruneKept() {
+    const now = this.now();
+    for (const t of await this.c.transfers.find({ keptUntil: { $lt: now } }, { projection: { _id: 1 } }).limit(500).toArray()) {
+      await this.c.parts.deleteMany({ transfer: t._id });
+      await this.c.transfers.updateOne({ _id: t._id }, { $unset: { keptUntil: '', keepToken: '' } });
+    }
   }
   // The source asks to take an unclaimed character back. Gives it the download path for its own snapshot.
   async reclaim(server, id) {
@@ -703,9 +752,12 @@ export class TravelStore {
     for (const cl of (Array.isArray(p?.held) ? p.held : []).slice(0, HELD_MAX)) if (CLASS_NAME.test(str(cl))) held.set(cl, (held.get(cl) ?? 0) + 1);
     // The claim, the character's new home, its ledger row and the held luggage are one unit (see atomic).
     const won = await this.atomic(async tx => {
-      if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }, tx))) return false;
+      // The snapshot is kept for a day for the winner alone (`kept`), so a crash before the game saved the arrival
+      // can be repaired. Without a keep time it goes now, as it always did.
+      const keep = this.keepFields();
+      if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id, ...keep }, tx))) return false;
       if (t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', asReturn ? 'returned' : 'arrived', '', tx);
-      await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+      if (!keep.keptUntil) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
       for (const [className, count] of held) await this.c.held.insertOne({ _id: await this.next('held', tx), network: t.network, steamId: t.steamId, transfer: t._id, server: server.id, className, count, at: this.now(), releasedAt: null }, this.w(tx));
       return true;
     });
@@ -894,8 +946,10 @@ export class TravelStore {
     const note = `forced by ${who}: ${reason}`;
     await this.atomic(async tx => {
       if (state) {
-        if (!(await this.settleTransfer(t._id, t.state, { state, settledBy: home, reason: note, forced: true }, tx))) throw refuse(409, 'This trip changed while settling it. Look at it again.', 'changed');
-        await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+        // A committed trip settled to a side keeps its snapshot for that side, as a land does; a reserved one has none.
+        const keep = state !== 'cancelled' ? this.keepFields() : {};
+        if (!(await this.settleTransfer(t._id, t.state, { state, settledBy: home, reason: note, forced: true, ...keep }, tx))) throw refuse(409, 'This trip changed while settling it. Look at it again.', 'changed');
+        if (!keep.keptUntil) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
       }
       // The character goes where the trip settled, from wherever a half-written trip left it.
       if (character) await this.setCharacter(t.network, t.steamId, t.name, 'home', home, '', `${to === 'source' ? 'returned' : 'arrived'}, ${note}`, '', tx);

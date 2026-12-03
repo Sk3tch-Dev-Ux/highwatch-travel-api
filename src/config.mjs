@@ -23,5 +23,8 @@ export function readConfig(env = process.env, { requireToken = true } = {}) {
   const consoleSetting = String(env.TRAVEL_CONSOLE ?? '').trim().toLowerCase();
   if (consoleSetting && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(consoleSetting)) throw new Error('TRAVEL_CONSOLE must be on or off (1 or 0).');
   const consoleOn = !['0', 'false', 'no', 'off'].includes(consoleSetting);
-  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn };
+  // How long a landed trip's snapshot is kept for crash repair, in hours. 0 deletes it at land, as before 1.5.0.
+  const keepHours = env.TRAVEL_KEEP_LANDED_HOURS === undefined || env.TRAVEL_KEEP_LANDED_HOURS === '' ? 24 : Number(env.TRAVEL_KEEP_LANDED_HOURS);
+  if (!Number.isInteger(keepHours) || keepHours < 0 || keepHours > 168) throw new Error('TRAVEL_KEEP_LANDED_HOURS must be a whole number of hours from 0 to 168.');
+  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000 };
 }

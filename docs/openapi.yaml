@@ -188,6 +188,34 @@ paths:
         '200': { $ref: '#/components/responses/ModAnswer' }
         '401': { $ref: '#/components/responses/ModError' }
         '403': { $ref: '#/components/responses/ModError' }
+  /travel/transfers/{transfer}/kept:
+    post:
+      tags: [mod]
+      summary: The kept copy of a landed snapshot, for the server that won the claim (crash repair)
+      description: >-
+        Answers transferId, steamId, state (landed or returned), home (this server), path (a GET for the snapshot
+        text), length, sha256 and expiresAt (when the copy is deleted). Refusals notLanded, notYours (who names the
+        winner) and gone. From API 1.5.0; a mod must treat a 404 as an API without it.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/transfer' }]
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
+  /travel/transfers/{transfer}/rebuild:
+    post:
+      tags: [mod]
+      summary: Records the one repair build of a kept copy
+      description: >-
+        Body attempt (8 to 64 letters, digits, _ or -), an id the mod makes for this repair. The first call records it
+        and answers ok with transferId, steamId, state and home; a repeat with the same attempt answers ok again; any
+        other answers rebuilt. Build only on ok. Refusals as kept, plus rebuilt. From API 1.5.0.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/transfer' }]
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
   /travel/groups:
     post:
       tags: [mod]
