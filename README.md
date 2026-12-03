@@ -189,8 +189,11 @@ The API then writes a trip's transfer, character and ledger row in one transacti
 start that transactions are unavailable, still runs, and repairs what a crash left half written with its
 reconciler, at start and every minute; each repair is one log line.
 
-**Run one API process per database.** It holds waiting game servers and its write queue in memory. Two processes
-on one database stay safe (MongoDB still lets only one claim win), but game servers would wait longer for news.
+**Run one API process per database.** It holds waiting game servers and its write queue in memory. A second
+writer on the same database (a second API process, or `travel-admin` while the API runs) is safe: only one claim
+wins, every write that decides where a character is is conditional on what it read, and a ledger reader never moves
+its cursor past a row another writer has not finished. But a second API process does not wake the first one's
+waiting game servers, so they hear its changes only on their next poll, up to 8 seconds later.
 
 ## Back up
 

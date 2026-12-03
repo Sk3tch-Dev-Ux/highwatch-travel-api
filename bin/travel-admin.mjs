@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Highwatch. Source-available, not open source: see LICENSE.
 // travel-admin: set up and look after a Travel network from the command line. It talks to MongoDB directly with
 // TRAVEL_MONGO_URL (from .env when run as `npm run admin -- ...`), so it works before the API is first started.
-// While the API runs, prefer the admin API for changes: the API serialises its own writes, not the CLI's.
+// It is a second writer beside a running API, and safe as one: every write goes through the same store functions as
+// the API's, each conditional on what it read (a hold never overwrites a trip that started meanwhile), and ledger
+// readers never pass a row that is still being written. A change made here reaches the game servers on their next
+// inbox poll (at most 8 seconds) rather than at once.
 
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';

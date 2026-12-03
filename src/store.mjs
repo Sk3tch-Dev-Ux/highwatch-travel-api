@@ -15,8 +15,11 @@
 //   none. On a standalone mongod there are no transactions: the writes go in turn, and reconcile() repairs a trip a
 //   crash left half settled, at start and every minute.
 // - Inside this process every write runs through `serial()`, so reads that decide a write never interleave with
-//   another write, and ledger sequence numbers are inserted in order (a reader's cursor never skips one).
-// Run one API process per database. Long-polls wait in memory, and the serial queue is per process.
+//   another write here.
+// - Another writer (a second process, travel-admin) is safe too: a character write is conditional on what it read
+//   (`expect` in setCharacter), and a ledger reader stops at a sequence number that is taken but not yet written
+//   (ledgerAfter), so its cursor never skips a row.
+// Run one API process per database all the same. Long-polls wait in memory, and a wake reaches only this process.
 
 import { createHash, randomBytes } from 'node:crypto';
 
@@ -67,6 +70,12 @@ export const RECONCILE_GRACE_MS = 30000;
 const RECONCILE_LOOKBACK_MS = 24 * 3600000;
 const RECONCILE_BATCH = 2000;
 const REASON_CHARS = 200;
+// setCharacter's `expect` for a record that must not exist yet.
+export const NEW = Symbol('new character');
+// A ledger reader stops at a missing sequence number (a row another writer has taken a number for and not yet
+// inserted), so its cursor never passes a row it has not seen. A hole older than this is a writer that crashed between
+// the two steps, and is passed.
+export const LEDGER_GAP_MS = 10000;
 // A landed trip's snapshot is kept this long for the server that won the claim, for crash repair (`kept`).
 export const KEEP_LANDED_MS = 24 * 3600000;
 
@@ -288,10 +297,17 @@ export class TravelStore {
   // Writes the character and appends one ledger row, as part of `tx` (see atomic). Only ever called inside serial(),
   // so ledger rows are inserted in sequence order and a reader's cursor never jumps a row that is not written yet.
   // With `expect`, the write happens only while the record still matches it (and never creates one): false when it
-  // did not, and then no ledger row is written either.
+  // did not, and then no ledger row is written either. `expect` NEW writes only a record that does not exist yet (a
+  // first sighting), so two writers that both read "none" cannot both create it.
   async setCharacter(network, steamId, name, state, home, transfer, reason, toServer = '', tx = null, expect = null) {
     const at = this.now();
     const set = { network, steamId, state, home, transfer, updatedAt: at };
+    if (expect === NEW) {
+      const r = await this.c.characters.updateOne({ _id: charId(network, steamId) }, { $setOnInsert: { ...set, name: name || '' } }, this.w(tx, { upsert: true }));
+      if (!r.upsertedCount) return false;
+      await this.appendLedger(network, steamId, state, home, toServer, reason, at, tx);
+      return true;
+    }
     // A name only replaces the stored one when given; a new record without one starts with ''. (MongoDB refuses an
     // empty $setOnInsert, so it is only sent when it has something.)
     const update = { $set: set };
@@ -393,7 +409,7 @@ export class TravelStore {
     const topDoc = await this.c.ledger.find({ network: m.network }).sort({ seq: -1 }).limit(1).next();
     const top = topDoc?.seq ?? 0;
     const full = ledgerAfter < 0 || ledgerAfter > top;
-    let changes;
+    let changes, ledgerCursor = ledgerAfter;
     if (full) {
       changes = [];
       for (const ch of await this.c.characters.find({ network: m.network }).toArray()) {
@@ -402,9 +418,22 @@ export class TravelStore {
         changes.push({ steamId: ch.steamId, state: ch.state, home: ch.home, to });
       }
     } else {
-      changes = (await this.c.ledger.find({ network: m.network, seq: { $gt: ledgerAfter } }).sort({ seq: 1 }).toArray()).map(r => ({ steamId: r.steamId, state: r.state, home: r.home, to: r.toServer }));
+      ({ changes, cursor: ledgerCursor } = await this.ledgerAfter(m.network, ledgerAfter));
     }
-    return { arrivals, returns, queue, cursor: queue.length ? queue.at(-1).id : after, ledger: { full, cursor: top, changes } };
+    return { arrivals, returns, queue, cursor: queue.length ? queue.at(-1).id : after, ledger: { full, cursor: full ? top : ledgerCursor, changes } };
+  }
+  // Ledger rows after a cursor, in order, up to the first hole that may still fill (see LEDGER_GAP_MS). The cursor
+  // answered is the last row given, so a game server never moves past a row it did not get.
+  async ledgerAfter(network, after) {
+    const rows = await this.c.ledger.find({ network, seq: { $gt: after } }).sort({ seq: 1 }).toArray();
+    const changes = [];
+    let cursor = after;
+    for (const r of rows) {
+      if (r.seq !== cursor + 1 && !(r.at < this.now() - LEDGER_GAP_MS)) break;
+      changes.push({ steamId: r.steamId, state: r.state, home: r.home, to: r.toServer });
+      cursor = r.seq;
+    }
+    return { changes, cursor };
   }
   async inbox(server, p) {
     const first = await this.serial(() => this.inboxNow(server, p));
@@ -457,7 +486,11 @@ export class TravelStore {
     const settings = (await this.c.networks.findOne({ _id: m.network }))?.settings ?? {};
     if (settings.startServer && settings.startServer !== server.id) throw failure(409, 'New characters start on the network start server.', 'startServer');
     this.allowNew(server.id);
-    await this.atomic(tx => this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx));
+    // Another process may create it between the read above and this write: then its record stands.
+    if (!(await this.atomic(tx => this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx, NEW)))) {
+      const now = await this.character(m.network, p.steamId);
+      return { steamId: p.steamId, state: now.state, home: now.home, created: false };
+    }
     return { steamId: p.steamId, state: 'home', home: server.id, created: true };
   }
 
@@ -483,7 +516,11 @@ export class TravelStore {
       id = await this.atomic(async tx => {
         const made = await this.insertTransfer(m, server, dest, { steamId: p.steamId, name: clean(p.name, 64), route: routeId, kind: 'character', group: null }, tx);
         // A character the ledger never saw lives here from now on, so the commit has a record to move.
-        if (!c) await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx);
+        if (!c && !(await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx, NEW))) {
+          // Another writer made the character meanwhile: it must still live here, free.
+          const now = await this.c.characters.findOne({ _id: charId(m.network, p.steamId) }, this.o(tx));
+          if (now?.state !== 'home' || now.home !== server.id) { if (!tx.session) await this.settleTransfer(made, 'reserved', { state: 'cancelled', reason: 'the character changed while reserving' }); throw failure(409, 'This character does not live on this server.', 'notHome'); }
+        }
         return made;
       });
     } catch (error) {
@@ -608,7 +645,11 @@ export class TravelStore {
         made = [];
         for (const x of members) made.push({ steamId: x.steamId, transferId: await this.insertTransfer(m, server, dest, { steamId: x.steamId, name: x.name, route: routeId, kind: 'character', group }, tx) });
         if (p?.vehicle === true) made.push({ steamId: `v${group}`, transferId: await this.insertTransfer(m, server, dest, { steamId: `v${group}`, name: 'Vehicle', route: routeId, kind: 'vehicle', group }, tx), vehicle: true });
-        for (const x of members) if (!known.get(x.steamId)) await this.setCharacter(m.network, x.steamId, x.name, 'home', server.id, '', 'first seen', '', tx);
+        for (const x of members) {
+          if (known.get(x.steamId) || await this.setCharacter(m.network, x.steamId, x.name, 'home', server.id, '', 'first seen', '', tx, NEW)) continue;
+          const now = await this.c.characters.findOne({ _id: charId(m.network, x.steamId) }, this.o(tx));
+          if (now?.state !== 'home' || now.home !== server.id) throw failure(409, 'This character does not live on this server.', 'notHome', x.steamId);
+        }
         return made;
       });
     } catch (error) {
@@ -679,6 +720,9 @@ export class TravelStore {
       if (!vehicle) await this.setCharacter(t.network, t.steamId, t.name, 'transit', server.id, t._id, 'departed', t.toServer, tx);
       // A party is shown to the destination only when every transfer in it is committed, and together.
       let ready = !t.group;
+      // Every commit of a party touches all of its transfers first. Two commits at once then conflict, and the one that
+      // runs again sees the other: without it, each could see the other still reserved and nobody marks the party ready.
+      if (t.group) await this.c.transfers.updateMany({ group: t.group }, { $inc: { groupRev: 1 } }, this.w(tx));
       if (t.group && !(await this.c.transfers.countDocuments({ group: t.group, state: { $ne: 'committed' } }, this.o(tx)))) {
         await this.c.transfers.updateMany({ group: t.group }, { $set: { groupReady: true } }, this.w(tx));
         ready = true;
@@ -925,7 +969,10 @@ export class TravelStore {
     const state = p?.state === 'held' ? 'held' : 'home';
     const home = str(p?.home) || c?.home || '';
     if (!(await this.c.members.findOne({ _id: home, network: id }))) throw refuse(400, 'Choose a home server in this network.', 'invalid', 'home');
-    await this.atomic(tx => this.setCharacter(id, steamId, c?.name ?? '', state, home, '', `${state === 'held' ? 'held' : 'set'} by ${clean(actor, 64) || 'Staff'}`, '', tx));
+    // Only while the record is still what was read above: a trip that started meanwhile, or another writer (a second
+    // process, travel-admin), is never overwritten.
+    const expect = c ? { state: c.state, home: c.home, transfer: c.transfer, updatedAt: c.updatedAt } : NEW;
+    if (!(await this.atomic(tx => this.setCharacter(id, steamId, c?.name ?? '', state, home, '', `${state === 'held' ? 'held' : 'set'} by ${clean(actor, 64) || 'Staff'}`, '', tx, expect)))) throw refuse(409, 'This character changed meanwhile. Look at it again.', 'changed');
     const now = await this.character(id, steamId);
     return { steamId: now.steamId, name: now.name, state: now.state, home: now.home, transfer: now.transfer, updatedAt: iso(now.updatedAt) };
   }
