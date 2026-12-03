@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Highwatch. Source-available, not open source: see LICENSE.
 // travel-admin: set up and look after a Travel network from the command line. It talks to MongoDB directly with
 // TRAVEL_MONGO_URL (from .env when run as `npm run admin -- ...`), so it works before the API is first started.
-// While the API runs, prefer the admin API for changes: the API serialises its own writes, not the CLI's.
+// It is a second writer beside a running API, and safe as one: every write goes through the same store functions as
+// the API's, each conditional on what it read (a hold never overwrites a trip that started meanwhile), and ledger
+// readers never pass a row that is still being written. A change made here reaches the game servers on their next
+// inbox poll (at most 8 seconds) rather than at once.
 
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -34,6 +37,12 @@ const HELP = `travel-admin <command>
   character hold <network> <steam64>
   character release <network> <steam64> [home server]
   send <network> <steam64> <server>       staff send: the character's home server runs the trip
+  transfer settle <network> <transfer> <source|destination|resume> <reason...>
+                                          settle a stuck trip by hand; the reason goes in the audit and the ledger
+  reconcile                               repair trips a crash left half settled (the API also does this every minute)
+  restored                                after a mongorestore, before the API starts: hold every committed trip for review,
+                                          close every server to new trips, move the queue past old cursors
+  member open <network> <server|all> <on|off>   open or close servers to new trips
 
 Server, network and route ids are the hex ids the list commands print. Full guide: README.md.`;
 
@@ -116,6 +125,22 @@ if (group === 'doctor') {
     } else if (group === 'character' && (verb === 'hold' || verb === 'release')) {
       need(2, `character ${verb} <network> <steam64>${verb === 'release' ? ' [home server]' : ''}`);
       out(await store.setState(rest[0], rest[1], { state: verb === 'hold' ? 'held' : 'home', home: rest[2] ?? '' }, 'travel-admin'));
+    } else if (group === 'transfer' && verb === 'settle') {
+      need(4, 'transfer settle <network> <transfer> <source|destination> <reason...>');
+      out(await store.forceSettle(rest[0], rest[1], { to: rest[2], reason: rest.slice(3).join(' ') }, 'travel-admin'));
+    } else if (group === 'restored') {
+      const r = await store.markRestored('travel-admin');
+      out(`Held ${r.held.length} trip${r.held.length === 1 ? '' : 's'} for review, lapsed ${r.lapsed} reservation${r.lapsed === 1 ? '' : 's'}, closed ${r.closed.length} server${r.closed.length === 1 ? '' : 's'} to new trips, queue counter now ${r.queueCursor}.
+For each held trip, find where the character really is (character show), then:
+  travel-admin transfer settle <network> <transfer> source|destination "<reason>"   or   ... resume "<reason>"
+Then open the servers again: travel-admin member open <network> all on`);
+    } else if (group === 'member' && verb === 'open') {
+      need(3, 'member open <network> <server|all> <on|off>');
+      if (rest[2] !== 'on' && rest[2] !== 'off') throw new Error('Usage: travel-admin member open <network> <server|all> <on|off>');
+      out(show(await store.setOpen(rest[0], rest[1], rest[2] === 'on', 'travel-admin')));
+    } else if (group === 'reconcile') {
+      const { repaired, conflicts } = await store.reconcile();
+      out(repaired.length || conflicts.length ? [...repaired.map(r => `repaired  ${JSON.stringify(r)}`), ...conflicts.map(c => `left alone ${JSON.stringify(c)} (force-settle it)`)].join('\n') : 'Nothing to repair.');
     } else if (group === 'send') {
       if (!verb || rest.length < 2) throw new Error('Usage: travel-admin send <network> <steam64> <server>');
       out(await store.send(verb, rest[0], rest[1], 'travel-admin'));

@@ -53,28 +53,49 @@ test('an admin sets up routes from and to their own server only, and every chang
   assert.deepEqual(audit.map(x => x.server), [a.id, b.id, a.id]);
 });
 
-test('an admin opens and closes servers, sets the start server, and holds, releases and sends characters', async t => {
+test('an admin opens and closes their own server, and holds, releases and sends characters that live on it', async t => {
   const f = await fixture(t);
   const { id, a, b } = await network(f);
   await f.staff('POST', `/v1/networks/${id}`, { inGameAdmin: true });
-  const closed = await admin(f, a, 'member.open', { server: b.id, open: false });
-  assert.equal(closed.servers.find(s => s.id === b.id).open, false);
-  assert.equal((await admin(f, a, 'member.open', { server: b.id, open: true })).servers.find(s => s.id === b.id).open, true);
-  assert.equal((await admin(f, a, 'network.startServer', { server: a.id })).network.settings.startServer, a.id);
-  assert.equal((await admin(f, a, 'network.startServer', { server: '' })).network.settings.startServer, '');
+  const closed = await admin(f, a, 'member.open', { server: a.id, open: false });
+  assert.equal(closed.servers.find(s => s.id === a.id).open, false);
+  assert.equal((await admin(f, a, 'member.open', { server: a.id, open: true })).servers.find(s => s.id === a.id).open, true);
 
   await f.mod(a.key, '/travel/home', { steamId: PLAYER, name: 'Ghost' });
   assert.equal((await admin(f, a, 'characters', { q: 'gho' })).characters[0].steamId, PLAYER);
   assert.equal((await admin(f, a, 'character', { steamId: PLAYER })).character.home, a.id);
   assert.equal((await admin(f, a, 'character', { steamId: '76561198012059999' })).code, 'unknownCharacter');
   assert.equal((await admin(f, a, 'character.hold', { steamId: PLAYER })).character.state, 'held');
-  const released = await admin(f, a, 'character.release', { steamId: PLAYER, home: b.id });
-  assert.equal(released.character.state, 'home'); assert.equal(released.character.home, b.id);
-  assert.equal((await admin(f, a, 'send', { steamId: PLAYER, to: a.id })).queuedOn, b.id);
-  // The ledger names the staff member and the server.
+  const released = await admin(f, a, 'character.release', { steamId: PLAYER });
+  assert.equal(released.character.state, 'home'); assert.equal(released.character.home, a.id);
+  assert.equal((await admin(f, a, 'send', { steamId: PLAYER, to: b.id })).queuedOn, a.id);
+  // The ledger names the staff member, the server's name and its id.
   const ledger = (await f.staff('GET', `/v1/networks/${id}/characters/${PLAYER}`)).body.ledger;
-  assert.ok(ledger.some(r => /Vis on Chernarus/.test(r.reason)), JSON.stringify(ledger));
+  assert.ok(ledger.some(r => r.reason.includes(`Vis on Chernarus (${a.id})`)), JSON.stringify(ledger));
+  const audit = (await f.staff('GET', `/v1/networks/${id}/audit`)).body.audit;
+  assert.ok(audit.every(x => x.staffFrom === a.id && x.server === a.id), 'the staff member is recorded as what that server said');
   assert.equal((await admin(f, a, 'nonsense')).code, 'unknownAction');
+});
+
+test('one server key cannot act on the rest of the network from the admin panel', async t => {
+  const f = await fixture(t);
+  const { id, a, b } = await network(f);
+  await f.staff('POST', `/v1/networks/${id}`, { inGameAdmin: true });
+  await f.mod(b.key, '/travel/home', { steamId: PLAYER, name: 'Ghost' });
+  // Another server's open state, the start server.
+  assert.equal((await admin(f, a, 'member.open', { server: b.id, open: false })).code, 'notYours');
+  assert.equal((await f.staff('GET', `/v1/networks/${id}`)).body.servers.find(s => s.id === b.id).open, true);
+  assert.equal((await admin(f, a, 'network.startServer', { server: a.id })).code, 'notYours');
+  assert.equal((await f.staff('GET', `/v1/networks/${id}`)).body.network.settings.startServer ?? '', '');
+  // A character that lives on another server: not listed, not shown, not held, released or sent.
+  assert.deepEqual((await admin(f, a, 'characters', { q: '' })).characters, []);
+  for (const action of ['character', 'character.hold', 'character.release', 'send']) assert.equal((await admin(f, a, action, { steamId: PLAYER, to: a.id })).code, 'notYours', action);
+  assert.equal((await f.mod(a.key, '/travel/ledger', { steamId: PLAYER })).body.state, 'home');
+  // Its own character cannot be released onto another server either.
+  await f.mod(a.key, '/travel/home', { steamId: '76561198012050002', name: 'Rook' });
+  await admin(f, a, 'character.hold', { steamId: '76561198012050002' });
+  assert.equal((await admin(f, a, 'character.release', { steamId: '76561198012050002', home: b.id })).code, 'notYours');
+  assert.equal((await f.staff('GET', `/v1/networks/${id}/audit`)).body.audit.filter(x => x.action !== 'character.hold').length, 0, 'nothing refused was audited as done');
 });
 
 test('the in-game admin switch reaches 0.6.0 mods only', async t => {

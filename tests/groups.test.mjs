@@ -50,6 +50,11 @@ test('a party with a vehicle: reserved together, shown to the destination only w
   // Each lands on its own claim; the vehicle has no ledger row. The destination could not place the vehicle, so it
   // is held under the group's vehicle id, and every member of the party sees it on their own record.
   for (const x of arrivals) assert.equal((await f.mod(b.key, `/travel/transfers/${x.transferId}/land`, x.kind === 'vehicle' ? { held: ['Boat_01_Orange'] } : {})).body.ok, true);
+  // A retried claim, of the vehicle as of a member, names the server that won it: this one.
+  for (const x of arrivals) {
+    const again = (await f.mod(b.key, `/travel/transfers/${x.transferId}/land`, {})).body;
+    assert.equal(again.code, 'claimed'); assert.equal(again.who, b.id, `${x.kind} retry names the winner`);
+  }
   for (const s of [LEAD, TWO, THREE]) assert.equal((await f.mod(b.key, '/travel/ledger', { steamId: s })).body.home, b.id);
   assert.equal(await f.api.store.c.characters.countDocuments({ steamId: r.vehicleId }), 0);
   for (const s of [LEAD, TWO, THREE]) {

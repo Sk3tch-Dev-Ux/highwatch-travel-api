@@ -215,6 +215,28 @@ function Get-Http([string]$Url, [int]$TimeoutMs = 5000) {
     } finally { $res.Close() }
 }
 
+# Asks the running API to stop gracefully (POST /v1/shutdown, answered only from this machine). Returns the status
+# and body; status 0 when nothing answered. The token is sent in a header, never on a command line.
+function Invoke-ApiStop([int]$Port, [string]$Token, [string]$BindHost = '') {
+    $address = '127.0.0.1'
+    if ($BindHost -eq '::1' -or $BindHost -eq '::') { $address = '[::1]' }
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("http://${address}:$Port/v1/shutdown")
+        $req.Method = 'POST'
+        $req.Timeout = 5000
+        $req.Headers.Add('Authorization', "Bearer $Token")
+        $req.ContentLength = 0
+        $res = $req.GetResponse()
+    } catch [System.Net.WebException] {
+        $res = $_.Exception.Response
+        if (-not $res) { return @{ Status = 0; Body = $_.Exception.Message } }
+    }
+    try {
+        $reader = New-Object System.IO.StreamReader($res.GetResponseStream())
+        return @{ Status = [int]$res.StatusCode; Body = $reader.ReadToEnd() }
+    } finally { $res.Close() }
+}
+
 # The API's node processes, found by their command line (this folder's src\server.mjs), never by image name.
 function Get-ApiProcess([string]$Root = $script:TravelRoot) {
     $server = Join-Path $Root 'src\server.mjs'

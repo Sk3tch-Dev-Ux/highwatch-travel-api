@@ -110,7 +110,7 @@ test('the audit filters by server and staff', async t => {
   const f = await fixture(t);
   const { id, a, b } = await network(f);
   await f.staff('POST', `/v1/networks/${id}`, { inGameAdmin: true });
-  await f.mod(a.key, '/travel/admin', { staff: { steamId: '76561198012050000', name: 'Vis' }, action: 'member.open', server: b.id, open: false });
+  await f.mod(a.key, '/travel/admin', { staff: { steamId: '76561198012050000', name: 'Vis' }, action: 'member.open', server: a.id, open: false });
   await f.mod(b.key, '/travel/admin', { staff: { steamId: '76561198012050001', name: 'Kay' }, action: 'member.open', server: b.id, open: true });
   assert.equal((await f.staff('GET', `/v1/networks/${id}/audit`)).body.audit.length, 2);
   assert.deepEqual((await f.staff('GET', `/v1/networks/${id}/audit?server=${a.id}`)).body.audit.map(x => x.staffName), ['Vis']);

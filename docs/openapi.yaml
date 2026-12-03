@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Highwatch Travel API
-  version: 1.4.0
+  version: 1.5.0
   summary: One DayZ character across a network of servers.
   description: |
     Two kinds of caller. The @Highwatch-Travel mod on each game server calls `/travel/...` with its server key as
@@ -91,6 +91,20 @@ paths:
     post:
       tags: [mod]
       summary: Where a character lives
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
+  /travel/ledger/page:
+    post:
+      tags: [mod]
+      summary: The whole ledger a page at a time, for a game server's start
+      description: >-
+        Body from (the steamId the page before ended on, or empty for the first page) and limit (1 to 2000, default
+        500). Answers cursor (the ledger's newest row when the page was read), changes [{steamId, state, home, to}] in
+        Steam64 order, next (the last steamId) and more. Keep the first page's cursor; after the last page ask the inbox
+        for ledgerAfter that cursor. From API 1.5.0; the inbox's unpaged ledgerAfter -1 still works for older mods.
       security: []
       requestBody: { $ref: '#/components/requestBodies/Mod' }
       responses:
@@ -188,6 +202,34 @@ paths:
         '200': { $ref: '#/components/responses/ModAnswer' }
         '401': { $ref: '#/components/responses/ModError' }
         '403': { $ref: '#/components/responses/ModError' }
+  /travel/transfers/{transfer}/kept:
+    post:
+      tags: [mod]
+      summary: The kept copy of a landed snapshot, for the server that won the claim (crash repair)
+      description: >-
+        Answers transferId, steamId, state (landed or returned), home (this server), path (a GET for the snapshot
+        text), length, sha256 and expiresAt (when the copy is deleted). Refusals notLanded, notYours (who names the
+        winner) and gone. From API 1.5.0; a mod must treat a 404 as an API without it.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/transfer' }]
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
+  /travel/transfers/{transfer}/rebuild:
+    post:
+      tags: [mod]
+      summary: Records the one repair build of a kept copy
+      description: >-
+        Body attempt (8 to 64 letters, digits, _ or -), an id the mod makes for this repair. The first call records it
+        and answers ok with transferId, steamId, state and home; a repeat with the same attempt answers ok again; any
+        other answers rebuilt. Build only on ok. Refusals as kept, plus rebuilt. From API 1.5.0.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/transfer' }]
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
   /travel/groups:
     post:
       tags: [mod]
@@ -258,6 +300,41 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Doctor' }
+        '401': { $ref: '#/components/responses/Refusal' }
+  /v1/shutdown:
+    post:
+      tags: [owner]
+      summary: Stops the API gracefully, from the API machine only
+      description: >-
+        For scripts/windows/stop-api.ps1, since Windows cannot send another process a stop signal. Answers 202, then
+        finishes the requests in hand and the write queue, closes MongoDB and exits. Refused (403) from any other
+        address or through a proxy (X-Forwarded-For or Forwarded present).
+      responses:
+        '202':
+          description: Stopping.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { const: stopping }
+        '401': { $ref: '#/components/responses/Refusal' }
+        '403': { $ref: '#/components/responses/Refusal' }
+  /v1/metrics:
+    get:
+      tags: [owner]
+      summary: Counters and gauges in Prometheus text format
+      description: >-
+        Requests and their time by route template, refusals by route and code, trip state changes by outcome, reconciler
+        repairs, the write queue's depth, inbox waiters, and per network characters by state, live and stuck trips and
+        servers online. Labels never carry a Steam64, a name or a transfer id. Scrape it with the admin token as a bearer
+        token.
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4.
+          content:
+            text/plain:
+              schema: { type: string }
         '401': { $ref: '#/components/responses/Refusal' }
   /v1/servers:
     get:
@@ -512,6 +589,51 @@ paths:
                   queuedOn: { type: string }
         '400': { $ref: '#/components/responses/Refusal' }
         '409': { $ref: '#/components/responses/Refusal' }
+  /v1/networks/{network}/transfers/{transfer}/settle:
+    post:
+      tags: [owner]
+      summary: Settles a stuck trip by hand, to its source or its destination, with a reason
+      description: >-
+        For a trip that cannot finish on its own. A reserved trip goes back to its source only. A committed trip is
+        settled as returned (source) or landed (destination); its snapshot parts are deleted and its character is put
+        home there. A trip that already settled but whose character still reads in transit on it has its character put
+        where it settled. The reason and the staff name go in the audit (action transfer.settle) and the ledger.
+      parameters:
+        - { $ref: '#/components/parameters/network' }
+        - { $ref: '#/components/parameters/transfer' }
+        - { $ref: '#/components/parameters/staff' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, reason]
+              properties:
+                to: { type: string, enum: [source, destination, resume] }
+                reason: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: The trip and its character after the change.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfer:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      state: { type: string }
+                      settledBy: { type: string }
+                      reason: { type: string }
+                  character:
+                    oneOf:
+                      - { $ref: '#/components/schemas/Character' }
+                      - { type: 'null' }
+        '400': { $ref: '#/components/responses/Refusal' }
+        '404': { $ref: '#/components/responses/Refusal' }
+        '409': { $ref: '#/components/responses/Refusal' }
   /v1/networks/{network}/routes:
     post:
       tags: [owner]
@@ -726,6 +848,10 @@ components:
             - routesMax
             - notYours
             - changed
+            - settled
+            - notCommitted
+            - notQuarantined
+            - held
     ModCode:
       description: The codes the mod reads. A refusal with none of its own carries its HTTP status as text ("400").
       type: string
@@ -836,6 +962,7 @@ components:
         server: { type: string }
         staffId: { type: string }
         staffName: { type: string }
+        staffFrom: { type: string, description: 'The game server whose staff list vouched for staffId and staffName (the same as server); empty for an owner change.' }
         action: { type: string }
         detail: { type: object }
         at: { type: string }

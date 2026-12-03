@@ -22,8 +22,9 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { MongoClient } from 'mongodb';
 import { readConfig } from './config.mjs';
-import { TravelStore, refuse, PART_CHARS } from './store.mjs';
+import { TravelStore, refuse, PART_CHARS, RECONCILE_GRACE_MS } from './store.mjs';
 import { doctorInProcess } from './doctor.mjs';
+import { Metrics, Buckets } from './metrics.mjs';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const KEY_HEAD_BYTES = 512;
@@ -84,7 +85,10 @@ export const ROUTES = [
 
   mod('/travel/beat', ({ store }, srv, p) => store.beat(srv, p), { max: 65536 }),
   mod('/travel/inbox', ({ store }, srv, p) => store.inbox(srv, p), { serial: false }),
-  mod('/travel/ledger', ({ store }, srv, p) => store.ledgerOf(srv, p)),
+  // One character's row. A read of one document, so it does not wait in the write queue.
+  mod('/travel/ledger', ({ store }, srv, p) => store.ledgerOf(srv, p), { serial: false }),
+  // The whole ledger a page at a time, for a game server's start (mods from 0.9). Reads only.
+  mod('/travel/ledger/page', ({ store }, srv, p) => store.ledgerPage(srv, p), { serial: false }),
   mod('/travel/quote', ({ store }, srv, p) => store.quote(srv, p)),
   mod('/travel/home', ({ store }, srv, p) => store.claimHome(srv, p)),
   mod('/travel/chat', ({ store }, srv, p) => store.chat(srv, p)),
@@ -94,12 +98,18 @@ export const ROUTES = [
   mod('/travel/transfers/{transfer}/cancel', ({ store, params }, srv) => store.cancel(srv, params.transfer)),
   mod('/travel/transfers/{transfer}/reclaim', ({ store, params }, srv) => store.reclaim(srv, params.transfer)),
   mod('/travel/transfers/{transfer}/land', ({ store, params }, srv, p) => store.land(srv, params.transfer, p)),
+  mod('/travel/transfers/{transfer}/kept', ({ store, params }, srv) => store.kept(srv, params.transfer), { serial: false }),
+  mod('/travel/transfers/{transfer}/rebuild', ({ store, params }, srv, p) => store.rebuild(srv, params.transfer, p)),
   mod('/travel/groups', ({ store }, srv, p) => store.reserveGroup(srv, p)),
   mod('/travel/groups/{group}/cancel', ({ store, params }, srv) => store.cancelGroup(srv, params.group)),
   mod('/travel/admin', ({ store }, srv, p) => store.admin(srv, p)),
   { method: 'GET', path: '/travel/snapshot/{transfer}/{token}', kind: 'snapshot' },
 
   owner('GET', '/v1/overview', async ({ store, db, config, now }) => ({ version: VERSION, ...(await store.overview()), doctor: await doctorInProcess({ db, config, now, version: VERSION }) })),
+  { method: 'GET', path: '/v1/metrics', kind: 'metrics' },
+  // A graceful stop, for scripts/windows/stop-api.ps1 (Windows has no SIGTERM for another process): from this machine
+  // only, never through a proxy.
+  { method: 'POST', path: '/v1/shutdown', kind: 'shutdown' },
   owner('GET', '/v1/doctor', ({ db, config, now }) => doctorInProcess({ db, config, now, version: VERSION })),
   owner('GET', '/v1/servers', async ({ store }) => ({ servers: await store.servers() })),
   owner('POST', '/v1/servers', async ({ store, body }) => store.serial(() => store.addServer(body?.name)), 201),
@@ -114,6 +124,7 @@ export const ROUTES = [
   owner('GET', '/v1/networks/{network}/characters', ({ store, params, url, integer }) => store.characters(params.network, { q: (url.searchParams.get('q') ?? '').slice(0, 64), limit: integer('limit', 100, 1, 500) })),
   owner('GET', '/v1/networks/{network}/characters/{steam64}', ({ store, params }) => store.history(params.network, params.steam64)),
   owner('POST', '/v1/networks/{network}/characters/{steam64}', ({ store, params, body, actor }) => store.serial(() => store.setState(params.network, params.steam64, body, actor))),
+  owner('POST', '/v1/networks/{network}/transfers/{transfer}/settle', ({ store, params, body, actor }) => store.serial(() => store.forceSettle(params.network, params.transfer, body, actor))),
   owner('POST', '/v1/networks/{network}/send', ({ store, params, body, actor }) => store.serial(() => store.send(params.network, String(body?.steamId ?? ''), String(body?.to ?? ''), actor))),
   owner('POST', '/v1/networks/{network}/routes', ({ store, params, body }) => store.serial(() => store.saveRoute(params.network, body))),
   owner('DELETE', '/v1/networks/{network}/routes/{route}', ({ store, params }) => store.serial(() => store.removeRoute(params.network, params.route))),
@@ -131,13 +142,46 @@ for (const r of ROUTES) {
   r.names = names;
 }
 
-export async function createApi(config, { now = Date.now, log = console.error, client: given = null } = {}) {
+export async function createApi(config, { now = Date.now, log = console.error, client: given = null, onShutdown = null } = {}) {
   const client = given ?? new MongoClient(config.mongoUrl, { serverSelectionTimeoutMS: 10000, appName: 'highwatch-travel-api' });
   if (!given) await client.connect();
   const db = client.db(config.dbName);
-  const store = await new TravelStore(db, { now }).init();
+  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto', ...(Number.isFinite(config.keepLandedMs) ? { keepLandedMs: config.keepLandedMs } : {}), ...(Number.isFinite(config.keepTransfersMs) ? { keepTransfersMs: config.keepTransfersMs } : {}), ...(Number.isFinite(config.keepQueueMs) ? { keepQueueMs: config.keepQueueMs } : {}) }).init();
   const consoleOn = config.console !== false;
   const logLine = fields => log(JSON.stringify({ at: iso(Date.now()), ...fields }));
+
+  // Metrics for GET /v1/metrics. Labels never carry a Steam64, a name or a transfer id (src/metrics.mjs).
+  const metrics = new Metrics()
+    .describe('travel_requests_total', 'counter', 'Requests answered, by route template and outcome: ok, a refusal code, or an HTTP status.')
+    .describe('travel_request_seconds', 'summary', 'Time to answer, by route template.')
+    .describe('travel_request_seconds_max', 'gauge', 'The slowest answer since the process started, by route template.')
+    .describe('travel_refusals_total', 'counter', 'Refusals a game server was told, by route template and code.')
+    .describe('travel_trips_total', 'counter', 'Trip state changes, by outcome.')
+    .describe('travel_reconcile_repairs_total', 'counter', 'Half-settled trips the reconciler repaired, by kind.')
+    .describe('travel_reconcile_conflicts', 'gauge', 'Committed trips the last reconcile left alone for staff to settle.')
+    .describe('travel_queue_depth', 'gauge', 'Jobs waiting in the write queue.')
+    .describe('travel_inbox_waiters', 'gauge', 'Inbox long-polls waiting.')
+    .describe('travel_transactions', 'gauge', '1 when trips are written in transactions (a replica set).')
+    .describe('travel_info', 'gauge', 'The running version.')
+    .describe('travel_characters', 'gauge', 'Characters by network and state.')
+    .describe('travel_live_transfers', 'gauge', 'Reserved and committed trips by network and state.')
+    .describe('travel_stuck_transfers', 'gauge', 'Committed trips past their transit time, by network.')
+    .describe('travel_servers_online', 'gauge', 'Member servers with a fresh beat, by network.');
+  store.metrics = metrics;
+
+  // Rate limits per server key (0 turns one off): every mod request, global chat, and new characters a server may
+  // make. A server over the request limit gets HTTP 429, as for too many unknown keys; chat and new characters over
+  // theirs are refused in the body (rateLimited), so the mod can say so.
+  const limits = { perSecond: 20, burst: 400, chatPerMinute: 60, newPerHour: 1000, ...(config.limits ?? {}) };
+  const perKey = new Buckets({ perSecond: limits.perSecond, burst: limits.burst });
+  const chatLimit = new Buckets({ perSecond: limits.chatPerMinute / 60, burst: Math.max(1, Math.ceil(limits.chatPerMinute / 4)) });
+  const newLimit = new Buckets({ perSecond: limits.newPerHour / 3600, burst: limits.newPerHour });
+  store.limitNew = (serverId, n = 1) => newLimit.take(serverId, n);
+  // One log line per refusal a game server is told, with ids and the code only.
+  const refused = (requestId, route, server, code) => {
+    metrics.inc('travel_refusals_total', { route, code });
+    logLine({ msg: 'Refused a game server.', requestId, route, server, code });
+  };
 
   // Failed attempts per client address, for server keys and the admin token alike: after thirty in ten minutes the
   // address gets 429 instead of 401. A valid key or token always passes, so a rotated key never locks a real server
@@ -151,10 +195,13 @@ export async function createApi(config, { now = Date.now, log = console.error, c
     // Forget windows that are over, so many addresses cannot grow the map without end.
     if (attempts.size > 10000) for (const [k, v] of attempts) if (Date.now() - v.since >= 600000) attempts.delete(k);
   };
-  const serverFor = async (req, key) => {
+  const serverFor = async (req, key, requestId, routePath) => {
     const s = await store.serverByKey(key);
     if (s) return s;
     failedAttempt(req);
+    // Logged when an address first fails and when it is first blocked, not for every guess.
+    const count = attempts.get(clientAddress(req))?.count;
+    if (count === 1 || count === 31) refused(requestId, routePath, '', count === 1 ? 'unknownKey' : 'rateLimited');
     if (limited(req)) throw refuse(429, 'Too many unknown keys from this address. Try again in a few minutes.', 'rateLimited');
     throw refuse(401, 'Unknown server key.', 'unknownKey');
   };
@@ -185,6 +232,13 @@ export async function createApi(config, { now = Date.now, log = console.error, c
   const server = http.createServer({ requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 }, async (req, res) => {
     const incoming = String(req.headers['x-request-id'] ?? '');
     const requestId = REQUEST_ID.test(incoming) ? incoming : randomBytes(8).toString('hex');
+    const started = process.hrtime.bigint();
+    let outcome = '';
+    res.on('finish', () => {
+      const r = route?.path ?? 'other';
+      metrics.inc('travel_requests_total', { route: r, outcome: outcome || String(res.statusCode) });
+      metrics.observe('travel_request_seconds', { route: r }, Number(process.hrtime.bigint() - started) / 1e9);
+    });
     res.setHeader('X-Request-Id', requestId);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -231,18 +285,32 @@ export async function createApi(config, { now = Date.now, log = console.error, c
         if (route.redirect) { res.statusCode = 302; res.setHeader('Location', route.redirect); res.end(); return; }
         await consoleFile(req, res, route.file ?? params.file, finish); return;
       }
+      if (route.kind === 'shutdown') {
+        const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress ?? '') && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
+        if (!local || !onShutdown) throw refuse(403, 'A stop is asked from the API machine itself.', 'forbidden');
+        logLine({ msg: 'Stopping: asked by the owner.', requestId });
+        send(202, { status: 'stopping' });
+        res.once('finish', () => setImmediate(onShutdown));
+        return;
+      }
+      if (route.kind === 'metrics') { finish(200, Buffer.from(await metricsText()), 'text/plain; version=0.0.4; charset=utf-8'); return; }
       if (route.kind === 'snapshot') { finish(200, await store.snapshot(params.transfer, params.token), 'application/json'); return; }
       if (route.kind === 'mod') {
         const { key, payload } = await keyedBody(req, route.max);
-        const srv = await serverFor(req, key);
+        const srv = await serverFor(req, key, requestId, route.path);
+        if (!perKey.take(srv.id)) { refused(requestId, route.path, srv.id, 'rateLimited'); throw refuse(429, 'This server sends too many requests. Slow down.', 'rateLimited'); }
         let result;
         try {
+          if (route.path === '/travel/chat' && !chatLimit.take(srv.id)) throw Object.assign(new Error('Too many global chat lines from this server. Wait a moment.'), { status: 409, code: 'rateLimited' });
           result = route.serial ? await store.serial(() => route.run(ctx, srv, payload)) : await route.run(ctx, srv, payload);
         } catch (error) {
-          if (![400, 404, 409].includes(error.status)) throw error;
+          if (![400, 404, 409].includes(error.status)) { if (Number.isInteger(error?.status) && error.status < 500) refused(requestId, route.path, srv.id, error.code || error.apiCode || String(error.status)); throw error; }
           // Unchanged since mod 0.1.0: the mod reads these codes, and a refusal with none carries its status number.
+          outcome = error.code || String(error.status);
+          refused(requestId, route.path, srv.id, outcome);
           send(200, { ok: false, code: error.code || String(error.status), error: error.message, who: error.who || '' }); return;
         }
+        outcome = 'ok';
         send(200, { ok: true, ...result }); return;
       }
       // owner
@@ -262,8 +330,57 @@ export async function createApi(config, { now = Date.now, log = console.error, c
     }
   });
 
+  // Gauges read when /v1/metrics is asked, with the store's indexes ({network, state} on both collections).
+  let lastConflicts = 0;
+  const metricsText = async () => {
+    const gauges = [
+      { name: 'travel_queue_depth', labels: {}, value: store.pending },
+      { name: 'travel_inbox_waiters', labels: {}, value: [...store.waiters.values()].reduce((n, s) => n + s.size, 0) },
+      { name: 'travel_transactions', labels: {}, value: store.transactions ? 1 : 0 },
+      { name: 'travel_info', labels: { version: VERSION }, value: 1 },
+      { name: 'travel_reconcile_conflicts', labels: {}, value: lastConflicts },
+    ];
+    const t = now();
+    for (const n of await db.collection('networks').find({}, { projection: { _id: 1 } }).toArray()) {
+      for (const state of ['home', 'transit', 'held']) gauges.push({ name: 'travel_characters', labels: { network: n._id, state }, value: await db.collection('characters').countDocuments({ network: n._id, state }) });
+      for (const state of ['reserved', 'committed']) gauges.push({ name: 'travel_live_transfers', labels: { network: n._id, state }, value: await db.collection('transfers').countDocuments({ network: n._id, state }) });
+      gauges.push({ name: 'travel_stuck_transfers', labels: { network: n._id }, value: await db.collection('transfers').countDocuments({ network: n._id, state: 'committed', expiresAt: { $lt: t } }) });
+      gauges.push({ name: 'travel_servers_online', labels: { network: n._id }, value: (await db.collection('members').find({ network: n._id }, { projection: { beatAt: 1 } }).toArray()).filter(m => store.online(m)).length });
+    }
+    return metrics.render(gauges);
+  };
+
+  // The reconciler: at start, then every reconcileMs. Each repair is one log line with ids only.
+  const reconcile = async () => {
+    try {
+      const { repaired, conflicts } = await store.serial(() => store.reconcile({ graceMs: config.reconcileGraceMs ?? RECONCILE_GRACE_MS }));
+      for (const r of repaired) metrics.inc('travel_reconcile_repairs_total', { kind: r.kind });
+      lastConflicts = conflicts.length;
+      for (const r of repaired) logLine({ msg: 'Repaired a half-settled trip.', ...r });
+      for (const c of conflicts) logLine({ msg: 'A committed trip disagrees with its character and was left alone. Force-settle it (README, "Settle a stuck trip").', ...c });
+      return { repaired, conflicts };
+    } catch (error) { logLine({ msg: 'The reconciler could not run.', error: error?.name ?? 'Error', code: typeof error?.code === 'number' ? error.code : undefined }); return null; }
+  };
+  await reconcile();
+  const reconcileMs = config.reconcileMs ?? 60000;
+  const reconcileTimer = reconcileMs > 0 ? setInterval(reconcile, reconcileMs) : null;
+  if (reconcileTimer?.unref) reconcileTimer.unref();
+
+  // Retention: at start, then every hour. One log line when it removed something.
+  const prune = async () => {
+    try {
+      const out = await store.serial(() => store.prune());
+      if (out.transfers || out.parts) logLine({ msg: 'Pruned old trips.', ...out });
+      return out;
+    } catch (error) { logLine({ msg: 'Pruning could not run.', error: error?.name ?? 'Error' }); return null; }
+  };
+  await prune();
+  const pruneTimer = setInterval(prune, 3600000);
+  if (pruneTimer.unref) pruneTimer.unref();
+
   let closing = null;
   return {
+    reconcile, prune, metrics,
     server, store, db, client, version: VERSION,
     listen: (port = config.port, host = config.host) => new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -272,6 +389,8 @@ export async function createApi(config, { now = Date.now, log = console.error, c
     close: () => {
       if (closing) return closing;
       closing = (async () => {
+        if (reconcileTimer) clearInterval(reconcileTimer);
+        clearInterval(pruneTimer);
         store.closeWaiters();
         await new Promise(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
         await store.tail.catch(() => {});
@@ -285,11 +404,16 @@ export async function createApi(config, { now = Date.now, log = console.error, c
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const config = readConfig();
-    const api = await createApi(config);
+    let stop = null;
+    const api = await createApi(config, { onShutdown: () => stop?.() });
     const at = await api.listen();
     const where = `${at.family === 'IPv6' ? `[${at.address}]` : at.address}:${at.port}`;
     console.log(`Highwatch Travel API ${VERSION} listening on ${where}, database ${config.dbName}. ${config.console ? `Console at http://${where}/console/.` : 'Console off.'} No keys, tokens or bodies are logged.`);
-    const stop = async () => { const t = setTimeout(() => process.exit(1), 10000); t.unref(); try { await api.close(); } finally { process.exit(0); } };
+    if (api.store.transactions) console.log(`Transactions on (replica set ${api.store.replicaSet || 'mongos'}): a trip's transfer, character and ledger row are written together.`);
+    else console.log('WARNING: transactions are unavailable, because MongoDB is a standalone server and not a replica set. A trip writes its transfer, character and ledger row one after another, and the reconciler repairs a trip a crash left half settled. Run MongoDB as a single-node replica set to close that window: docs/mongodb-setup.md, "Replica set".');
+    // A stop finishes the requests in hand and the write queue, then closes MongoDB. Ten seconds at most.
+    let stopping = false;
+    stop = async () => { if (stopping) return; stopping = true; console.log('Stopping the Travel API: finishing the requests in hand.'); const t = setTimeout(() => process.exit(1), 10000); t.unref(); try { await api.close(); console.log('Stopped.'); } finally { process.exit(0); } };
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

@@ -103,6 +103,13 @@ async function checkMongo(db, dbName, add) {
     const on = `database ${dbName}${version ? `, MongoDB ${version}` : ''}`;
     if (users.length) add('OK', 'mongodb', `connected as ${users.join(', ')}, ${on}`);
     else add('WARN', 'mongodb', `connected without a user, so authentication is off. Turn it on (docs/mongodb-setup.md). ${on}`);
+    // Transactions need a replica set (a single node is enough). Without one a crash can leave a trip half settled
+    // until the reconciler repairs it.
+    let hello = null;
+    try { hello = await db.command({ hello: 1 }); } catch { hello = null; }
+    if (hello?.setName) add('OK', 'mongodb', `replica set ${hello.setName}: a trip's transfer, character and ledger row are written in one transaction`);
+    else if (hello?.msg === 'isdbgrid') add('OK', 'mongodb', 'mongos: a trip is written in one transaction');
+    else add('WARN', 'mongodb', 'a standalone server, so there are no transactions: a crash can leave a trip half settled until the reconciler repairs it. Run a single-node replica set (docs/mongodb-setup.md, "Replica set").');
     return true;
   } catch (error) {
     add('FAIL', 'mongodb', `cannot use ${dbName}: ${error.message}`);

@@ -23,5 +23,20 @@ export function readConfig(env = process.env, { requireToken = true } = {}) {
   const consoleSetting = String(env.TRAVEL_CONSOLE ?? '').trim().toLowerCase();
   if (consoleSetting && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(consoleSetting)) throw new Error('TRAVEL_CONSOLE must be on or off (1 or 0).');
   const consoleOn = !['0', 'false', 'no', 'off'].includes(consoleSetting);
-  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn };
+  // How long a landed trip's snapshot is kept for crash repair, in hours. 0 deletes it at land, as before 1.5.0.
+  const keepHours = env.TRAVEL_KEEP_LANDED_HOURS === undefined || env.TRAVEL_KEEP_LANDED_HOURS === '' ? 24 : Number(env.TRAVEL_KEEP_LANDED_HOURS);
+  if (!Number.isInteger(keepHours) || keepHours < 0 || keepHours > 168) throw new Error('TRAVEL_KEEP_LANDED_HOURS must be a whole number of hours from 0 to 168.');
+  // Rate limits per server key; 0 turns one off (README, "Security").
+  const whole = (name, fallback, max) => {
+    const raw = env[name];
+    const n = raw === undefined || raw === '' ? fallback : Number(raw);
+    if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`${name} must be a whole number from 0 to ${max}.`);
+    return n;
+  };
+  const limits = { perSecond: whole('TRAVEL_RATE_PER_SECOND', 20, 10000), burst: whole('TRAVEL_RATE_BURST', 400, 100000), chatPerMinute: whole('TRAVEL_CHAT_PER_MINUTE', 60, 10000), newPerHour: whole('TRAVEL_NEW_CHARACTERS_PER_HOUR', 1000, 1000000) };
+  // Retention: settled trips are kept this many days (0 for ever); chat and staff sends wait this many hours.
+  const keepTransfersDays = whole('TRAVEL_KEEP_TRANSFERS_DAYS', 180, 3650);
+  const keepQueueHours = whole('TRAVEL_KEEP_QUEUE_HOURS', 1, 168);
+  if (!keepQueueHours) throw new Error('TRAVEL_KEEP_QUEUE_HOURS must be a whole number from 1 to 168.');
+  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000, limits, keepTransfersMs: keepTransfersDays * 86400000, keepQueueMs: keepQueueHours * 3600000 };
 }

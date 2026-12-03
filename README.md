@@ -56,7 +56,7 @@ hand, on any system:
    - `TRAVEL_MONGO_URL`: the travel user's connection string from step 1;
    - `TRAVEL_ADMIN_TOKEN`: `npm run admin -- token` prints one. It is the password to the owner API: keep it secret.
 
-4. **Start it:** `npm start`. It prints `Highwatch Travel API 1.4.0 listening on 127.0.0.1:6070`. Check
+4. **Start it:** `npm start`. It prints `Highwatch Travel API 1.5.0 listening on 127.0.0.1:6070`. Check
    http://127.0.0.1:6070/readyz in a browser: `{"status":"ok","db":"ok"}`.
 
 ## Reach it from your game servers
@@ -184,8 +184,16 @@ WantedBy=multi-user.target
 
 Then `sudo systemctl enable --now highwatch-travel`.
 
-**Run one API process per database.** It holds waiting game servers and its write queue in memory. Two processes
-on one database stay safe (MongoDB still lets only one claim win), but game servers would wait longer for news.
+**Run MongoDB as a replica set** (a single node is enough, [docs/mongodb-setup.md, Replica set](docs/mongodb-setup.md#replica-set)).
+The API then writes a trip's transfer, character and ledger row in one transaction. On a standalone server it says at
+start that transactions are unavailable, still runs, and repairs what a crash left half written with its
+reconciler, at start and every minute; each repair is one log line.
+
+**Run one API process per database.** It holds waiting game servers and its write queue in memory. A second
+writer on the same database (a second API process, or `travel-admin` while the API runs) is safe: only one claim
+wins, every write that decides where a character is is conditional on what it read, and a ledger reader never moves
+its cursor past a row another writer has not finished. But a second API process does not wake the first one's
+waiting game servers, so they hear its changes only on their next poll, up to 8 seconds later.
 
 ## Back up
 
@@ -193,11 +201,37 @@ The database is the only copy of the ledger and of every character in transit. B
 [docs/mongodb-setup.md, Backups](docs/mongodb-setup.md#backups). On Windows, `scripts\windows\backup.ps1` and
 `restore.ps1` do it, and `install.ps1 -RegisterBackup` runs the backup at 04:00 every night.
 
+### Retention
+
+The API deletes settled trips and their snapshot parts after 180 days (`TRAVEL_KEEP_TRANSFERS_DAYS`, 0 keeps them),
+checked at start and every hour, and chat and staff sends after an hour (`TRAVEL_KEEP_QUEUE_HOURS`). A trip still on
+its way, one held after a restore, and the ledger are never deleted.
+
+### After a restore
+
+A restore takes the database back to the backup. A trip that was on its way then may have landed since, but reads as
+on its way again, and a game server would build that character a second time. So right after `mongorestore`, before
+the API starts, run `npm run admin -- restored` (`restore.ps1` does it for you). It:
+
+- holds every trip that was on its way for review: no server is offered it and no claim lands it;
+- lets every unfinished reservation lapse;
+- closes every server to new trips;
+- moves the chat and send queue past what the game servers had already read.
+
+Then, for each held trip (`npm run admin -- network show`, the console, or `GET /v1/overview`, `quarantined`), find
+where the character really is and settle it: `transfer settle <network> <transfer> destination` when it was built
+there, `source` when it was not and the player is back on the server it left, or `resume` to let the trip go on as it
+was. Then open the servers: `npm run admin -- member open <network> all on`.
+
 ## Check it
 
 ```sh
 npm run admin -- doctor
 ```
+
+`GET /v1/metrics` (with the admin token as a bearer token) gives Prometheus counters and gauges: requests and their
+time by route, refusals by code, trips by outcome, reconciler repairs, the write queue, and per network characters by
+state, live and stuck trips and servers online. No Steam64 is in it.
 
 One line per check, `OK`, `WARN` or `FAIL`: MongoDB reachable and signed in, the indexes, the admin token's format,
 each server's last beat and mod version, routes that use a server outside their network, trips past their transit
@@ -224,12 +258,38 @@ npm run admin -- character release <network> <steam64> [home server]
 npm run admin -- send <network> <steam64> <server>        # its home server runs the trip
 ```
 
+### Settle a stuck trip
+
+A trip normally ends on its own: the destination claims it, or after 15 minutes the server it left takes it back. When
+neither can happen (a server that will never come back, a claim staff know landed), settle it by hand:
+
+```sh
+npm run admin -- character show <network> <steam64>       # the trip's id is in "transfers"
+npm run admin -- transfer settle <network> <transfer> source "Livonia was retired"
+npm run admin -- transfer settle <network> <transfer> destination "built on Livonia, claim answer lost"
+npm run admin -- transfer settle <network> <transfer> resume "never arrived"   # only a trip held after a restore
+```
+
+`source` gives the character back to the server it left, `destination` lands it where it was going. A reason is
+required; it goes in the audit and the ledger with who did it. The owner API does the same:
+`POST /v1/networks/:id/transfers/:transfer/settle {to, reason}`. Only settle a trip when you know where the character
+really is: settling it to one side means the other side can no longer claim it.
+
+`npm run admin -- reconcile` runs the reconciler once by hand (the API runs it every minute).
+
 ## Security
 
 - Server keys are stored as SHA-256 hashes; the API cannot show a key again. A leaked key:
   `npm run admin -- server rotate <server>`, then put the new one in that server's config.
 - Thirty unknown keys from one address in ten minutes and it is refused for a while.
 - Thirty wrong admin tokens from one address count the same way.
+- Each server key has rate limits, so a buggy mod or a stolen key cannot flood the API: 20 requests a second with
+  bursts of 400 (then HTTP 429), 60 global chat lines a minute, and 1,000 new characters an hour (then
+  `rateLimited` in the answer). `TRAVEL_RATE_PER_SECOND`, `TRAVEL_RATE_BURST`, `TRAVEL_CHAT_PER_MINUTE` and
+  `TRAVEL_NEW_CHARACTERS_PER_HOUR` change them; 0 turns one off.
+- Every refusal a game server is told is one log line: the route, the server's id, the code and the request id.
+- The in-game admin panel acts only on what is the calling server's own: its routes, its open or closed state, and
+  the characters whose home it is.
 - No key, token or request body is ever written to the log. Every answer carries `X-Request-Id`, and the log line
   of a failed request names it, so a report can point at one line.
 - The console sends a strict Content-Security-Policy: its own scripts and styles only, no remote origin, no framing.
@@ -240,7 +300,9 @@ npm run admin -- send <network> <steam64> <server>        # its home server runs
 
 `npm test` runs the suite against a real MongoDB, on a throwaway database per test that is dropped afterwards
 (`TRAVEL_TEST_MONGO_URL`, default `mongodb://127.0.0.1:27017`, needs a server without authentication or a user that
-may create and drop databases). The tests include claims racing from two processes, and a check that
+may create and drop databases). Point it at a single-node replica set (docs/mongodb-setup.md, "For tests or a lab")
+to run the transaction tests too; on a standalone server they are skipped. The tests include claims racing from two
+processes, and a check that
 `docs/openapi.yaml` describes exactly the routes `src/server.mjs` answers.
 
 The console is plain JavaScript modules and CSS in `console/`, with no build step and no dependency: edit a file and
