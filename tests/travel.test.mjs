@@ -78,7 +78,9 @@ test('a character moves once, the second claim is refused, and the ledger follow
   // One claim wins. The second, and a claim by the wrong server, never build a character.
   assert.equal((await f.mod(a.key, `/travel/transfers/${trip.id}/land`, {})).status, 403);
   assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/land`, { length: Buffer.byteLength(trip.text, 'utf8') })).body.ok, true);
-  assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {})).body.code, 'claimed');
+  const again = await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {});
+  assert.equal(again.body.code, 'claimed');
+  assert.equal(again.body.who, b.id, 'a repeated claim names the server that won it: this one');
   assert.equal((await fetch(f.base + arrival.path)).status, 404, 'a landed snapshot is gone');
   const ledger = await f.mod(b.key, '/travel/ledger', { steamId: GHOST });
   assert.equal(ledger.body.state, 'home'); assert.equal(ledger.body.home, b.id);
@@ -102,8 +104,10 @@ test('an unclaimed character goes back to its source after the transit time, and
   assert.equal(back.body.ok, true);
   assert.equal(await (await fetch(f.base + back.body.path)).text(), trip.text);
   assert.equal((await f.mod(a.key, `/travel/transfers/${trip.id}/land`, { as: 'return' })).body.ok, true);
-  // B comes back late with the arrival it never processed: refused.
-  assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {})).body.code, 'claimed');
+  // B comes back late with the arrival it never processed: refused, and told the source won it.
+  const late = await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {});
+  assert.equal(late.body.code, 'claimed');
+  assert.equal(late.body.who, a.id);
   assert.equal((await f.mod(a.key, '/travel/ledger', { steamId: GHOST })).body.home, a.id);
 });
 

@@ -50,6 +50,10 @@ const GROUPS_FROM = [0, 6, 0];
 export const PARTY_MAX = 4;
 const MONEY_MAX = 10000000;
 export const ROUTES_MAX = 64;
+// A route is one row of the departures board, sent to the player as one JSON string. The game delivers an RPC string
+// whole only up to 1023 bytes, and the mod (0.8.0 on, HwTravelAsks.HW_PIECE_MAX) leaves a row over 1000 bytes off
+// the board. A route is refused here above 900 bytes, which leaves room for the numbers the mod fills in per player.
+export const BOARD_ROW_MAX = 900;
 const HELD_MAX = 200;
 const LIVE = ['reserved', 'committed'];
 
@@ -62,6 +66,14 @@ export const refuse = (status, message, apiCode, field = '') => Object.assign(fa
 const token = () => randomBytes(32).toString('base64url');
 const clean = (v, max) => str(v).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
 const atLeast = (version, min) => { const v = str(version).split('.').map(n => Number.parseInt(n, 10) || 0); for (let i = 0; i < min.length; i++) if ((v[i] ?? 0) !== min[i]) return (v[i] ?? 0) > min[i]; return true; };
+// The UTF-8 bytes of a route as the mod writes it on the departures board (HwTravelBoardRoute, its keys in that
+// order), with the destination's name and world, and the per-player numbers at their widest.
+export const boardRowBytes = (r, toName = '', toWorld = '') => {
+  const area = z => ({ x: z?.x ?? 0, z: z?.z ?? 0, radius: z?.radius ?? 0, label: z?.label ?? '' });
+  const row = { id: r.id, code: r.code ?? '', name: r.name, to: r.to, toName, toWorld, online: false, open: false, players: 1000, slots: 1000, enabled: false, here: false, distanceM: 99999, terminal: area(r.terminal), landing: area(r.landing), cost: (r.cost ?? []).map(c => ({ type: c.type, count: c.count })), money: r.money ?? 0, moneyFromAtm: false, maxWeightKg: r.maxWeightKg ?? 0, hours: r.hours ?? '', cooldownMin: r.cooldownMin ?? 0, waitSeconds: r.waitSeconds ?? 0, cooldownLeftSec: 604800, vehicles: false };
+  return Buffer.byteLength(JSON.stringify(row), 'utf8');
+};
+const tooBig = bytes => `This route is ${bytes} bytes on the departures board, over the ${BOARD_ROW_MAX} one row can carry. Shorten its name, its zone labels or its fare classes.`;
 export const hashKey = key => createHash('sha256').update(str(key)).digest('hex');
 const charId = (network, steamId) => `${network}:${steamId}`;
 
@@ -550,7 +562,12 @@ export class TravelStore {
     if (asReturn && t.expiresAt >= this.now()) throw failure(409, 'The destination still has time to claim this character.', 'notExpired');
     if (Number.isInteger(p?.length) && p.length !== t.length) throw failure(409, 'The snapshot you hold is not the one committed.', 'length');
     if (!asReturn && t.group && !t.groupReady) throw failure(409, 'The rest of the party has not left yet.', 'notReady');
-    if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }))) throw failure(409, `This transfer is ${(await this.transfer(id)).state}; do not build the character.`, 'claimed');
+    // A claim that lost says who won it (`who`): a server whose first claim answer was lost asks again and must
+    // tell its own win from the source taking the character or vehicle back (mod 0.8.0 on, FA-TRAVEL-06).
+    if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }))) {
+      const now = await this.transfer(id);
+      throw failure(409, `This transfer is ${now.state}; do not build the character.`, 'claimed', now.settledBy ?? '');
+    }
     if (t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', asReturn ? 'returned' : 'arrived');
     await this.c.parts.deleteMany({ transfer: t._id });
     // Held luggage: classes this server has no config for, so they could not be built. Kept, never deleted.
@@ -642,6 +659,13 @@ export class TravelStore {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw refuse(400, 'Give the game port.', 'invalid', 'port');
     const other = await this.c.members.findOne({ _id: server });
     if (other && other.network !== id) throw refuse(409, 'That server is in another travel network.', 'otherNetwork');
+    // A new name is on the departures board of every route to this server: each must still fit one row.
+    const label = clean(p?.label, 64);
+    const name = label || (await this.serverRecord(server)).name;
+    for (const d of await this.c.routes.find({ network: id, 'body.to': server }).toArray()) {
+      const bytes = boardRowBytes(d.body, name, str(other?.beat?.world));
+      if (bytes > BOARD_ROW_MAX) throw refuse(400, `With this name the route ${d.body.name} is ${bytes} bytes on the departures board, over the ${BOARD_ROW_MAX} one row can carry. Choose a shorter server name, or shorten that route's name, zone labels or fare classes first.`, 'invalid', 'label');
+    }
     await this.c.members.updateOne({ _id: server }, { $set: { network: id, label: clean(p?.label, 64), address, port, open: p?.open !== false }, $setOnInsert: { beatAt: null, beat: {} } }, { upsert: true });
     return this.network(id);
   }
@@ -773,6 +797,9 @@ export class TravelStore {
   async saveRoute(id, p) {
     await this.netOrFail(id);
     const r = await this.parseRoute(id, p);
+    const dest = await this.serverView(await this.c.members.findOne({ _id: r.to }));
+    const bytes = boardRowBytes(r, dest.name, dest.world);
+    if (bytes > BOARD_ROW_MAX) throw refuse(400, tooBig(bytes), 'invalid', 'route');
     const exists = await this.c.routes.findOne({ _id: r.id }, { projection: { network: 1 } });
     if (exists && exists.network !== id) throw refuse(409, 'That route id belongs to another network.', 'otherNetwork');
     if (!exists && await this.c.routes.countDocuments({ network: id }) >= ROUTES_MAX) throw refuse(409, `A network has at most ${ROUTES_MAX} routes.`, 'routesMax');

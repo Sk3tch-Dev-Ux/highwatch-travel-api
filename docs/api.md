@@ -38,6 +38,14 @@ Refusal codes: `notMember`, `notHome`, `transit`, `held`, `offline`, `closed`, `
 `cooldown`, `snapshot`, `upgrade`, `notReady`, `departed`, `noVehicles`, `adminOff`, `notYours`, `unknownAction`,
 `unknownCharacter`, `routes`, `vehicleOnly`. A refusal may name a party member in `who`.
 
+A `claimed` refusal of `land` names in `who` the server that settled the transfer, for a character and for a
+vehicle, on every answer, a retry too. A server whose first claim answer was lost asks again and reads `who`: its own
+id means its first claim won and it builds; another id means the other side won and it must not build. `who` is
+empty only when nobody settled it (a cancelled or lapsed transfer).
+
+A route is one row of the departures board. A route over 900 bytes as that row (`boardRowBytes`), or a member name
+that would push a route to it over, is refused when it is saved (`invalid`).
+
 ### Parties and vehicles (mod 0.6.0)
 
 A party trip is one transfer per member, plus one for the vehicle when there is one, under one `group` id. The
