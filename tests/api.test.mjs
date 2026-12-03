@@ -6,18 +6,21 @@ import { fileURLToPath } from 'node:url';
 import { TravelStore, TRANSIT_MS } from '../src/store.mjs';
 import { fixture, MONGO_URL } from './fixture.mjs';
 
-const GHOST = '76561198012030000';
+const GHOST = '76561198012030000', ROOK = '76561202255230301';
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/travel-admin.mjs', import.meta.url));
 const snapshot = steamId => JSON.stringify({ steamId, version: 1, items: [{ t: 'Apple', p: -1 }] });
 
-async function pair(f) {
+// Two member servers, or three with `third` (a second destination, for reserves that are not repeats).
+async function pair(f, third = false) {
   const a = await f.api.store.addServer('Chernarus'), b = await f.api.store.addServer('Livonia');
+  const c = third ? await f.api.store.addServer('Sakhal') : null;
   const net = (await f.staff('POST', '/v1/networks', { name: 'Lab' })).body.network.id;
   await f.staff('POST', `/v1/networks/${net}/members`, { server: a.id, address: '10.0.0.1', port: 2302 });
   await f.staff('POST', `/v1/networks/${net}/members`, { server: b.id, address: '10.0.0.2', port: 2402 });
-  for (const s of [a, b]) await f.mod(s.key, '/travel/beat', { maxPlayers: 60 });
-  return { net, a, b };
+  if (c) await f.staff('POST', `/v1/networks/${net}/members`, { server: c.id, address: '10.0.0.3', port: 2502 });
+  for (const s of [a, b, c].filter(Boolean)) await f.mod(s.key, '/travel/beat', { maxPlayers: 60 });
+  return { net, a, b, c };
 }
 async function committed(f, a, b) {
   const r = await f.mod(a.key, '/travel/transfers', { steamId: GHOST, name: 'Ghost', to: b.id });
@@ -51,24 +54,37 @@ test('the owner API needs the admin token; server keys are shown once, rotate, a
   assert.equal((await fetch(`${f.base}/readyz`).then(r => r.json())).db, 'ok');
 });
 
-test('five reserves at once for one character: exactly one wins, the rest are told the character is travelling', async t => {
+test('five reserves at once for one character: one reservation, and every repeat of the same trip is answered with it', async t => {
   const f = await fixture(t);
-  const { a, b } = await pair(f);
+  const { a, b, c } = await pair(f, true);
   const results = await Promise.all(Array.from({ length: 5 }, () => f.mod(a.key, '/travel/transfers', { steamId: GHOST, name: 'Ghost', to: b.id })));
-  assert.equal(results.filter(r => r.body.ok).length, 1, JSON.stringify(results.map(r => r.body.code)));
-  assert.ok(results.filter(r => !r.body.ok).every(r => r.body.code === 'transit'));
+  assert.ok(results.every(r => r.body.ok), JSON.stringify(results.map(r => r.body.code)));
+  assert.equal(new Set(results.map(r => r.body.transferId)).size, 1, 'the same reservation each time');
+  assert.equal(await f.api.db.collection('transfers').countDocuments({ live: true }), 1);
+  // Reserves racing for two different trips: exactly one wins, the other is told the character is travelling.
+  const rivals = await Promise.all([b, c, b, c].map(to => f.mod(a.key, '/travel/transfers', { steamId: ROOK, name: 'Rook', to: to.id })));
+  const won = new Set(rivals.filter(r => r.body.ok).map(r => r.body.transferId));
+  assert.equal(won.size, 1, JSON.stringify(rivals.map(r => r.body.code)));
+  assert.ok(rivals.filter(r => !r.body.ok).every(r => r.body.code === 'transit'));
+  assert.equal(await f.api.db.collection('transfers').countDocuments({ live: true, steamId: ROOK }), 1);
 });
 
-test('a second API process on the same database cannot reserve the same character: the unique index holds without the queue', async t => {
+test('a second API process on the same database cannot make a second trip for the same character: the unique index holds without the queue', async t => {
   const f = await fixture(t);
-  const { a, b } = await pair(f);
+  const { a, b, c } = await pair(f, true);
   // A second store over the same database stands for a second process: it does not share the first one's queue.
   const other = await new TravelStore(f.api.db, { now: () => f.clock.now }).init();
   const server = { id: a.id, name: a.name };
-  const tries = await Promise.allSettled([f.api.store.reserve(server, { steamId: GHOST, to: b.id }), other.reserve(server, { steamId: GHOST, to: b.id }), other.reserve(server, { steamId: GHOST, to: b.id })]);
-  assert.equal(tries.filter(x => x.status === 'fulfilled').length, 1);
-  assert.ok(tries.filter(x => x.status === 'rejected').every(x => x.reason.code === 'transit'));
+  // The same trip from both processes: one reservation, handed to every caller that asked for that trip.
+  const same = await Promise.allSettled([f.api.store.reserve(server, { steamId: GHOST, to: b.id }), other.reserve(server, { steamId: GHOST, to: b.id }), other.reserve(server, { steamId: GHOST, to: b.id })]);
+  assert.ok(same.every(x => x.status === 'fulfilled' || x.reason.code === 'transit'), JSON.stringify(same.map(x => x.reason?.code ?? 'ok')));
+  assert.equal(new Set(same.filter(x => x.status === 'fulfilled').map(x => x.value.transferId)).size, 1);
   assert.equal(await f.api.db.collection('transfers').countDocuments({ live: true }), 1);
+  // Two different trips from two processes: one wins.
+  const rival = await Promise.allSettled([f.api.store.reserve(server, { steamId: ROOK, to: b.id }), other.reserve(server, { steamId: ROOK, to: c.id })]);
+  assert.equal(rival.filter(x => x.status === 'fulfilled').length, 1);
+  assert.ok(rival.filter(x => x.status === 'rejected').every(x => x.reason.code === 'transit'));
+  assert.equal(await f.api.db.collection('transfers').countDocuments({ live: true }), 2);
 });
 
 test('claims racing for one snapshot: one land wins, whether the rivals are repeats, a second process, or the source taking it back', async t => {

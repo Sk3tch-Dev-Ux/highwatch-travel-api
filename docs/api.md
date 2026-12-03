@@ -22,7 +22,7 @@ always has.
 | `POST /travel/quote` | steamId | seconds left on each route's cooldown from this server |
 | `POST /travel/home` | steamId, name | claims a never-seen character for this server (or `startServer`) |
 | `POST /travel/chat` | steamId, name, text | queues the line for every other server in the network |
-| `POST /travel/transfers` | steamId, name, to, route (optional) | reserves a trip: transferId, partChars, partsMax |
+| `POST /travel/transfers` | steamId, name, to, route (optional) | reserves a trip: transferId, partChars, partsMax. Safe to send again: while that trip is still reserved, the same character from the same server to the same server on the same route answers the same transferId, with its parts cleared and its full five minutes. Another trip for a character with a live one answers `transit`. `POST /travel/groups` follows the same rule for the same members and vehicle. |
 | `POST /travel/transfers/:id/part` | n, data | stores one part of the snapshot |
 | `POST /travel/transfers/:id/commit` | parts, length (UTF-8 bytes) | the snapshot is safe: sha256, expiresAt |
 | `POST /travel/transfers/:id/cancel` | | gives up a reservation |

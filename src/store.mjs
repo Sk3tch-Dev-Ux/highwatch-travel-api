@@ -450,13 +450,60 @@ export class TravelStore {
     const routeId = await this.routeFor(m, server, p, p.steamId);
     // A vehicle route runs between vehicle terminals and takes cars only (owner, 2026-10-24): nobody goes on foot.
     if (routeId && (await this.route(m.network, routeId))?.vehicles) throw failure(409, 'This is a vehicle route. Drive up to its vehicle terminal.', 'vehicleOnly');
-    const id = await this.atomic(async tx => {
-      const made = await this.insertTransfer(m, server, dest, { steamId: p.steamId, name: clean(p.name, 64), route: routeId, kind: 'character', group: null }, tx);
-      // A character the ledger never saw lives here from now on, so the commit has a record to move.
-      if (!c) await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx);
-      return made;
-    });
+    // A reserve whose answer was lost, sent again: the same reservation, not "already travelling".
+    const repeat = async () => {
+      const again = await this.repeatReserve(m, server, [p.steamId], dest._id, routeId, false);
+      return again ? { transferId: again.transfers[0].transferId, expiresAt: again.expiresAt, partChars: PART_CHARS, partsMax: PARTS_MAX } : null;
+    };
+    const first = await repeat();
+    if (first) return first;
+    let id;
+    try {
+      id = await this.atomic(async tx => {
+        const made = await this.insertTransfer(m, server, dest, { steamId: p.steamId, name: clean(p.name, 64), route: routeId, kind: 'character', group: null }, tx);
+        // A character the ledger never saw lives here from now on, so the commit has a record to move.
+        if (!c) await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx);
+        return made;
+      });
+    } catch (error) {
+      // The same reserve from another process got there first: the same answer it got.
+      if (error?.code === 'transit') { const raced = await repeat(); if (raced) return raced; }
+      throw error;
+    }
     return { transferId: id, expiresAt: iso(this.now() + RESERVE_MS), partChars: PART_CHARS, partsMax: PARTS_MAX };
+  }
+  // A reserve, solo or party, that repeats one this server already holds: the same characters, from here, to the same
+  // server, on the same route, every transfer still reserved (nothing committed) and in time. The mod never got the
+  // first answer, so it holds no transfer id and has sent no part; any part stored is from an attempt it gave up.
+  // The reservation is handed out again, emptied of parts and with its full time. Anything else is not a repeat and
+  // answers as before (`transit`).
+  async repeatReserve(m, server, steamIds, to, routeId, vehicle) {
+    const now = this.now();
+    const live = await this.c.transfers.find({ network: m.network, steamId: { $in: steamIds }, live: true }).toArray();
+    if (live.length !== steamIds.length) return null;
+    const group = live[0].group ?? null;
+    const same = t => t.state === 'reserved' && t.fromServer === server.id && t.toServer === to && (t.route ?? '') === routeId && t.kind === 'character' && (t.group ?? null) === group && t.expiresAt >= now;
+    if (!live.every(same)) return null;
+    let all = live;
+    if (group) {
+      // Every transfer of the party is part of this repeat: the same members, and a vehicle only when asked again.
+      all = await this.c.transfers.find({ group }).toArray();
+      const cars = all.filter(t => t.kind === 'vehicle');
+      if (all.length !== live.length + cars.length || cars.length !== (vehicle ? 1 : 0) || !cars.every(t => t.state === 'reserved' && t.expiresAt >= now)) return null;
+    } else if (steamIds.length !== 1 || vehicle) return null;
+    const expiresAt = now + RESERVE_MS;
+    const ok = await this.atomic(async tx => {
+      for (const t of all) {
+        const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { expiresAt } }, this.o(tx));
+        if (!r.modifiedCount && !r.matchedCount) return false;
+        await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+      }
+      return true;
+    });
+    if (!ok) return null;
+    const byId = new Map(live.map(t => [t.steamId, t._id]));
+    const car = all.find(t => t.kind === 'vehicle');
+    return { group: group ?? '', transfers: steamIds.map(s => ({ steamId: s, transferId: byId.get(s) })), vehicleTransferId: car?._id ?? '', vehicleId: car?.steamId ?? '', expiresAt: iso(expiresAt) };
   }
   // The destination must be in the network, open, online, on the same Terje settings, with room for `seats`.
   async destination(server, m, to, seats) {
@@ -528,6 +575,8 @@ export class TravelStore {
     const vehicleRoute = routeId ? (await this.route(m.network, routeId))?.vehicles === true : false;
     if (p?.vehicle === true && routeId && !vehicleRoute) throw failure(409, 'This route does not take vehicles. Use a vehicle terminal.', 'noVehicles');
     if (p?.vehicle !== true && vehicleRoute) throw failure(409, 'This is a vehicle route. Drive up to its vehicle terminal.', 'vehicleOnly');
+    const again = await this.repeatReserve(m, server, members.map(x => x.steamId), dest._id, routeId, p?.vehicle === true);
+    if (again) return { ...again, partChars: PART_CHARS, partsMax: PARTS_MAX };
     const group = randomBytes(12).toString('hex');
     // In a transaction a refusal leaves nothing behind; without one, what was inserted is cancelled again.
     let made = [];
