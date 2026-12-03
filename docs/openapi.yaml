@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Highwatch Travel API
-  version: 1.4.0
+  version: 1.5.0
   summary: One DayZ character across a network of servers.
   description: |
     Two kinds of caller. The @Highwatch-Travel mod on each game server calls `/travel/...` with its server key as

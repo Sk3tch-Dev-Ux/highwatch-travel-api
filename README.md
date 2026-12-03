@@ -56,7 +56,7 @@ hand, on any system:
    - `TRAVEL_MONGO_URL`: the travel user's connection string from step 1;
    - `TRAVEL_ADMIN_TOKEN`: `npm run admin -- token` prints one. It is the password to the owner API: keep it secret.
 
-4. **Start it:** `npm start`. It prints `Highwatch Travel API 1.4.0 listening on 127.0.0.1:6070`. Check
+4. **Start it:** `npm start`. It prints `Highwatch Travel API 1.5.0 listening on 127.0.0.1:6070`. Check
    http://127.0.0.1:6070/readyz in a browser: `{"status":"ok","db":"ok"}`.
 
 ## Reach it from your game servers
