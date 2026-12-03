@@ -14,6 +14,10 @@ from one address (429, `rateLimited`) and an oversized body (413, `tooLarge`) ke
 owner API's refusal shape (below). A refusal the mod has no code for carries its status as text (`"400"`), as it
 always has.
 
+Each server key has rate limits: requests a second (HTTP 429, `rateLimited`, like too many bad keys), and global chat
+lines a minute and new characters an hour (`{ok: false, code: "rateLimited"}`). Every refusal a game server is told
+is one log line with the route, the server's id, the code and the request id.
+
 | Route | Body | Answer |
 |---|---|---|
 | `POST /travel/beat` | players `[{steamId, name}]`, maxPlayers, world, terje, version | the network, its servers, everyone online, its routes |
@@ -151,6 +155,7 @@ Keys, tokens and bodies are still never logged.
 | Route | Does |
 |---|---|
 | `GET /v1/overview` | everything the console's landing page shows, in one call: every registered server (with `network`, `""` when in none), and each network with its servers (with mod `version` and `beatAgeSec`), routes, character counts by state, held characters, held luggage still kept, live trips (`stuck` when committed and past the transit time, `lapsing` when a reservation is past its time), plus the doctor's results |
+| `GET /v1/metrics` | Prometheus text (format 0.0.4): `travel_requests_total{route,outcome}`, `travel_request_seconds` (sum, count) and `_max` by route, `travel_refusals_total{route,code}`, `travel_trips_total{outcome}`, `travel_reconcile_repairs_total{kind}`, `travel_queue_depth`, `travel_inbox_waiters`, `travel_transactions`, and per network `travel_characters{state}`, `travel_live_transfers{state}`, `travel_stuck_transfers`, `travel_servers_online`. Labels never carry a Steam64, a name or a transfer id. |
 | `GET /v1/doctor` | the checks of `travel-admin doctor`, run inside the API: `{results: [{level, check, text}], failed}` |
 | `GET /v1/servers` | every server (never its key) |
 | `POST /v1/servers` `{name}` | adds a server. The answer holds its key, **shown once**. |

@@ -106,10 +106,19 @@ export class TravelStore {
     // server id -> set of resolvers waiting on its inbox.
     this.waiters = new Map();
     this.tail = Promise.resolve();
+    // Jobs waiting in the write queue, for /v1/metrics.
+    this.pending = 0;
+    // Set by the server: counters (src/metrics.mjs) and the cap on new characters per server.
+    this.metrics = null;
+    this.limitNew = null;
   }
+  bump(outcome) { this.metrics?.inc('travel_trips_total', { outcome }); }
+  // A cap on the characters one server may create in an hour, so a buggy mod or a stolen key cannot fill the ledger
+  // with Steam64 ids nobody plays.
+  allowNew(serverId, n = 1) { if (n > 0 && this.limitNew && !this.limitNew(serverId, n)) throw failure(409, 'This server made too many new characters in the last hour. Try again later.', 'rateLimited'); }
 
   // One write at a time in this process: see the header.
-  serial(fn) { const run = this.tail.then(() => fn()); this.tail = run.catch(() => {}); return run; }
+  serial(fn) { this.pending += 1; const run = this.tail.then(() => fn()).finally(() => { this.pending -= 1; }); this.tail = run.catch(() => {}); return run; }
 
   // Whether this MongoDB runs transactions: a replica set member (even a single node) or a mongos. A standalone
   // mongod does not.
@@ -315,7 +324,7 @@ export class TravelStore {
   async sweep() {
     const now = this.now();
     for (const t of await this.c.transfers.find({ state: 'reserved', expiresAt: { $lt: now } }, { projection: { _id: 1 } }).toArray()) {
-      await this.atomic(async tx => { if (await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' }, tx)) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); });
+      if (await this.atomic(async tx => { if (!(await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' }, tx))) return false; await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); return true; })) this.bump('lapsed');
     }
     await this.c.queue.deleteMany({ at: { $lt: now - QUEUE_KEEP_MS } });
     await this.pruneKept();
@@ -447,6 +456,7 @@ export class TravelStore {
     if (existing) return { steamId: p.steamId, state: existing.state, home: existing.home, created: false };
     const settings = (await this.c.networks.findOne({ _id: m.network }))?.settings ?? {};
     if (settings.startServer && settings.startServer !== server.id) throw failure(409, 'New characters start on the network start server.', 'startServer');
+    this.allowNew(server.id);
     await this.atomic(tx => this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx));
     return { steamId: p.steamId, state: 'home', home: server.id, created: true };
   }
@@ -466,7 +476,8 @@ export class TravelStore {
       return again ? { transferId: again.transfers[0].transferId, expiresAt: again.expiresAt, partChars: PART_CHARS, partsMax: PARTS_MAX } : null;
     };
     const first = await repeat();
-    if (first) return first;
+    if (first) { this.bump('reserve repeated'); return first; }
+    if (!c) this.allowNew(server.id);
     let id;
     try {
       id = await this.atomic(async tx => {
@@ -477,9 +488,10 @@ export class TravelStore {
       });
     } catch (error) {
       // The same reserve from another process got there first: the same answer it got.
-      if (error?.code === 'transit') { const raced = await repeat(); if (raced) return raced; }
+      if (error?.code === 'transit') { const raced = await repeat(); if (raced) { this.bump('reserve repeated'); return raced; } }
       throw error;
     }
+    this.bump('reserved');
     return { transferId: id, expiresAt: iso(this.now() + RESERVE_MS), partChars: PART_CHARS, partsMax: PARTS_MAX };
   }
   // A reserve, solo or party, that repeats one this server already holds: the same characters, from here, to the same
@@ -586,7 +598,8 @@ export class TravelStore {
     if (p?.vehicle === true && routeId && !vehicleRoute) throw failure(409, 'This route does not take vehicles. Use a vehicle terminal.', 'noVehicles');
     if (p?.vehicle !== true && vehicleRoute) throw failure(409, 'This is a vehicle route. Drive up to its vehicle terminal.', 'vehicleOnly');
     const again = await this.repeatReserve(m, server, members.map(x => x.steamId), dest._id, routeId, p?.vehicle === true);
-    if (again) return { ...again, partChars: PART_CHARS, partsMax: PARTS_MAX };
+    if (again) { this.bump('reserve repeated'); return { ...again, partChars: PART_CHARS, partsMax: PARTS_MAX }; }
+    this.allowNew(server.id, members.filter(x => !known.get(x.steamId)).length);
     const group = randomBytes(12).toString('hex');
     // In a transaction a refusal leaves nothing behind; without one, what was inserted is cancelled again.
     let made = [];
@@ -602,6 +615,7 @@ export class TravelStore {
       if (!this.transactions) for (const t of made) if (await this.settleTransfer(t.transferId, 'reserved', { state: 'cancelled', reason: 'the party could not reserve' })) await this.c.parts.deleteMany({ transfer: t.transferId });
       throw error;
     }
+    this.bump('reserved');
     const vehicle = made.find(t => t.vehicle);
     return { group, transfers: made.filter(t => !t.vehicle).map(({ steamId, transferId }) => ({ steamId, transferId })), vehicleTransferId: vehicle?.transferId ?? '', vehicleId: vehicle?.steamId ?? '', expiresAt: iso(this.now() + RESERVE_MS), partChars: PART_CHARS, partsMax: PARTS_MAX };
   }
@@ -621,7 +635,7 @@ export class TravelStore {
         if (was === 'committed' && t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', 'trip called off', '', tx);
         return true;
       });
-      if (done) cancelled++;
+      if (done) { cancelled++; this.bump('cancelled'); }
     }
     return { ok: true, cancelled };
   }
@@ -672,11 +686,12 @@ export class TravelStore {
       if (ready) tx.wakes.add(t.toServer);
       return ready;
     });
+    this.bump('committed');
     return { ok: true, transferId: t._id, sha256, expiresAt: iso(now + TRANSIT_MS), groupReady };
   }
   async cancel(server, id) {
     const t = await this.ownTransfer(server, id, 'reserved');
-    await this.atomic(async tx => { if (await this.settleTransfer(t._id, 'reserved', { state: 'cancelled', reason: 'cancelled by the source' }, tx)) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); });
+    if (await this.atomic(async tx => { if (!(await this.settleTransfer(t._id, 'reserved', { state: 'cancelled', reason: 'cancelled by the source' }, tx))) return false; await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); return true; })) this.bump('cancelled');
     return { ok: true };
   }
   // The snapshot download. Only the right token for the right side: the destination's while committed, the
@@ -767,6 +782,7 @@ export class TravelStore {
       const now = await this.transfer(id);
       throw failure(409, `This transfer is ${now.state}; do not build the character.`, 'claimed', now.settledBy ?? '');
     }
+    this.bump(asReturn ? 'returned' : 'landed');
     return { ok: true, home: server.id };
   }
   // Global chat: queued for every other member of the network.
@@ -957,6 +973,7 @@ export class TravelStore {
       await this.c.audit.insertOne({ _id: await this.next('audit', tx), network: id, server: '', staffId: '', staffName: who, action: 'transfer.settle', detail: { transfer: t._id, steamId: t.steamId, to, home, was: t.state, reason }, at: this.now() }, this.w(tx));
       tx.wakes.add(t.fromServer); tx.wakes.add(t.toServer);
     });
+    this.bump(`forced to ${to}`);
     const now = await this.transfer(t._id);
     const c = character ? await this.character(t.network, t.steamId) : null;
     return { transfer: { id: now._id, state: now.state, settledBy: now.settledBy, reason: now.reason }, character: c ? { steamId: c.steamId, name: c.name, state: c.state, home: c.home, transfer: c.transfer, updatedAt: iso(c.updatedAt) } : null };

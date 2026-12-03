@@ -287,6 +287,22 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Doctor' }
         '401': { $ref: '#/components/responses/Refusal' }
+  /v1/metrics:
+    get:
+      tags: [owner]
+      summary: Counters and gauges in Prometheus text format
+      description: >-
+        Requests and their time by route template, refusals by route and code, trip state changes by outcome, reconciler
+        repairs, the write queue's depth, inbox waiters, and per network characters by state, live and stuck trips and
+        servers online. Labels never carry a Steam64, a name or a transfer id. Scrape it with the admin token as a bearer
+        token.
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4.
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Refusal' }
   /v1/servers:
     get:
       tags: [owner]

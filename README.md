@@ -204,6 +204,10 @@ The database is the only copy of the ledger and of every character in transit. B
 npm run admin -- doctor
 ```
 
+`GET /v1/metrics` (with the admin token as a bearer token) gives Prometheus counters and gauges: requests and their
+time by route, refusals by code, trips by outcome, reconciler repairs, the write queue, and per network characters by
+state, live and stuck trips and servers online. No Steam64 is in it.
+
 One line per check, `OK`, `WARN` or `FAIL`: MongoDB reachable and signed in, the indexes, the admin token's format,
 each server's last beat and mod version, routes that use a server outside their network, trips past their transit
 time, and the API answering on its port. It only reads. It exits with 1 when a check fails, so a monitoring task
@@ -253,6 +257,13 @@ really is: settling it to one side means the other side can no longer claim it.
   `npm run admin -- server rotate <server>`, then put the new one in that server's config.
 - Thirty unknown keys from one address in ten minutes and it is refused for a while.
 - Thirty wrong admin tokens from one address count the same way.
+- Each server key has rate limits, so a buggy mod or a stolen key cannot flood the API: 20 requests a second with
+  bursts of 400 (then HTTP 429), 60 global chat lines a minute, and 1,000 new characters an hour (then
+  `rateLimited` in the answer). `TRAVEL_RATE_PER_SECOND`, `TRAVEL_RATE_BURST`, `TRAVEL_CHAT_PER_MINUTE` and
+  `TRAVEL_NEW_CHARACTERS_PER_HOUR` change them; 0 turns one off.
+- Every refusal a game server is told is one log line: the route, the server's id, the code and the request id.
+- The in-game admin panel acts only on what is the calling server's own: its routes, its open or closed state, and
+  the characters whose home it is.
 - No key, token or request body is ever written to the log. Every answer carries `X-Request-Id`, and the log line
   of a failed request names it, so a report can point at one line.
 - The console sends a strict Content-Security-Policy: its own scripts and styles only, no remote origin, no framing.

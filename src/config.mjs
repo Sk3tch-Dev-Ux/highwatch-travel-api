@@ -26,5 +26,13 @@ export function readConfig(env = process.env, { requireToken = true } = {}) {
   // How long a landed trip's snapshot is kept for crash repair, in hours. 0 deletes it at land, as before 1.5.0.
   const keepHours = env.TRAVEL_KEEP_LANDED_HOURS === undefined || env.TRAVEL_KEEP_LANDED_HOURS === '' ? 24 : Number(env.TRAVEL_KEEP_LANDED_HOURS);
   if (!Number.isInteger(keepHours) || keepHours < 0 || keepHours > 168) throw new Error('TRAVEL_KEEP_LANDED_HOURS must be a whole number of hours from 0 to 168.');
-  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000 };
+  // Rate limits per server key; 0 turns one off (README, "Security").
+  const whole = (name, fallback, max) => {
+    const raw = env[name];
+    const n = raw === undefined || raw === '' ? fallback : Number(raw);
+    if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`${name} must be a whole number from 0 to ${max}.`);
+    return n;
+  };
+  const limits = { perSecond: whole('TRAVEL_RATE_PER_SECOND', 20, 10000), burst: whole('TRAVEL_RATE_BURST', 400, 100000), chatPerMinute: whole('TRAVEL_CHAT_PER_MINUTE', 60, 10000), newPerHour: whole('TRAVEL_NEW_CHARACTERS_PER_HOUR', 1000, 1000000) };
+  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000, limits };
 }
