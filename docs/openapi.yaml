@@ -512,6 +512,51 @@ paths:
                   queuedOn: { type: string }
         '400': { $ref: '#/components/responses/Refusal' }
         '409': { $ref: '#/components/responses/Refusal' }
+  /v1/networks/{network}/transfers/{transfer}/settle:
+    post:
+      tags: [owner]
+      summary: Settles a stuck trip by hand, to its source or its destination, with a reason
+      description: >-
+        For a trip that cannot finish on its own. A reserved trip goes back to its source only. A committed trip is
+        settled as returned (source) or landed (destination); its snapshot parts are deleted and its character is put
+        home there. A trip that already settled but whose character still reads in transit on it has its character put
+        where it settled. The reason and the staff name go in the audit (action transfer.settle) and the ledger.
+      parameters:
+        - { $ref: '#/components/parameters/network' }
+        - { $ref: '#/components/parameters/transfer' }
+        - { $ref: '#/components/parameters/staff' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, reason]
+              properties:
+                to: { type: string, enum: [source, destination] }
+                reason: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: The trip and its character after the change.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfer:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      state: { type: string }
+                      settledBy: { type: string }
+                      reason: { type: string }
+                  character:
+                    oneOf:
+                      - { $ref: '#/components/schemas/Character' }
+                      - { type: 'null' }
+        '400': { $ref: '#/components/responses/Refusal' }
+        '404': { $ref: '#/components/responses/Refusal' }
+        '409': { $ref: '#/components/responses/Refusal' }
   /v1/networks/{network}/routes:
     post:
       tags: [owner]
@@ -726,6 +771,9 @@ components:
             - routesMax
             - notYours
             - changed
+            - settled
+            - notCommitted
+            - held
     ModCode:
       description: The codes the mod reads. A refusal with none of its own carries its HTTP status as text ("400").
       type: string

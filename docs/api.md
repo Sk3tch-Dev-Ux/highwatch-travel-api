@@ -123,6 +123,9 @@ query field is wrong. The codes:
 | `transit` | 409 | the character is travelling |
 | `notHome` | 409 | only a character at home can be sent |
 | `routesMax` | 409 | the network has 64 routes |
+| `settled` | 409 | the trip has already settled |
+| `notCommitted` | 409 | a reserved trip cannot be settled to its destination |
+| `held` | 409 | staff hold the character: release it first |
 | `unavailable` | 503 | the database did not answer; try again |
 
 ### Request ids
@@ -149,8 +152,9 @@ Keys, tokens and bodies are still never logged.
 | `DELETE /v1/networks/:id/members/:server` | removes it, unless a trip is on its way to or from it |
 | `GET /v1/networks/:id/characters?q=&limit=` | characters, newest change first |
 | `GET /v1/networks/:id/characters/:steam64` | one character (`character`, null when never seen), its ledger, trips and held items. A party vehicle the destination could not place is held under the group's vehicle id and shows on every member's record with `vehicle: true` and its `group`. |
-| `POST /v1/networks/:id/characters/:steam64` `{state: "held"\|"home", home?}` | holds it, releases it, or moves its home (never while travelling) |
+| `POST /v1/networks/:id/characters/:steam64` `{state: "held"\|"home", home?}` | holds it, releases it, or moves its home (never while its trip is live; a character left in transit on a trip that already settled may be moved) |
 | `POST /v1/networks/:id/send` `{steamId, to}` | a staff send: the home server runs the trip, with no route rules |
+| `POST /v1/networks/:id/transfers/:transfer/settle` `{to: "source"\|"destination", reason}` | settles a stuck trip by hand: `transfer` (id, state, settledBy, reason) and `character` after it. A reserved trip only goes to its source (`notCommitted`). A trip that already settled is refused (`settled`) unless its character still reads in transit on it, which puts the character where it settled. A held character is refused (`held`). The reason and `X-Travel-Staff` go in the audit (`transfer.settle`) and the ledger. |
 | `POST /v1/networks/:id/routes` `{...route}` | creates a route, or updates it when the body has its `id` |
 | `DELETE /v1/networks/:id/routes/:route` | removes it (`unknownRoute` when there is none) |
 | `GET /v1/networks/:id/audit?limit=&server=&staff=` | what the in-game admin panels changed, newest first; `server` and `staff` (a Steam64 or a name) narrow it |

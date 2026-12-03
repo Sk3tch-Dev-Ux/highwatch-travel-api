@@ -34,6 +34,9 @@ const HELP = `travel-admin <command>
   character hold <network> <steam64>
   character release <network> <steam64> [home server]
   send <network> <steam64> <server>       staff send: the character's home server runs the trip
+  transfer settle <network> <transfer> <source|destination> <reason...>
+                                          settle a stuck trip by hand; the reason goes in the audit and the ledger
+  reconcile                               repair trips a crash left half settled (the API also does this every minute)
 
 Server, network and route ids are the hex ids the list commands print. Full guide: README.md.`;
 
@@ -116,6 +119,12 @@ if (group === 'doctor') {
     } else if (group === 'character' && (verb === 'hold' || verb === 'release')) {
       need(2, `character ${verb} <network> <steam64>${verb === 'release' ? ' [home server]' : ''}`);
       out(await store.setState(rest[0], rest[1], { state: verb === 'hold' ? 'held' : 'home', home: rest[2] ?? '' }, 'travel-admin'));
+    } else if (group === 'transfer' && verb === 'settle') {
+      need(4, 'transfer settle <network> <transfer> <source|destination> <reason...>');
+      out(await store.forceSettle(rest[0], rest[1], { to: rest[2], reason: rest.slice(3).join(' ') }, 'travel-admin'));
+    } else if (group === 'reconcile') {
+      const { repaired, conflicts } = await store.reconcile();
+      out(repaired.length || conflicts.length ? [...repaired.map(r => `repaired  ${JSON.stringify(r)}`), ...conflicts.map(c => `left alone ${JSON.stringify(c)} (force-settle it)`)].join('\n') : 'Nothing to repair.');
     } else if (group === 'send') {
       if (!verb || rest.length < 2) throw new Error('Usage: travel-admin send <network> <steam64> <server>');
       out(await store.send(verb, rest[0], rest[1], 'travel-admin'));

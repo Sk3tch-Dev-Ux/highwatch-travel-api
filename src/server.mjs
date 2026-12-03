@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { MongoClient } from 'mongodb';
 import { readConfig } from './config.mjs';
-import { TravelStore, refuse, PART_CHARS } from './store.mjs';
+import { TravelStore, refuse, PART_CHARS, RECONCILE_GRACE_MS } from './store.mjs';
 import { doctorInProcess } from './doctor.mjs';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -114,6 +114,7 @@ export const ROUTES = [
   owner('GET', '/v1/networks/{network}/characters', ({ store, params, url, integer }) => store.characters(params.network, { q: (url.searchParams.get('q') ?? '').slice(0, 64), limit: integer('limit', 100, 1, 500) })),
   owner('GET', '/v1/networks/{network}/characters/{steam64}', ({ store, params }) => store.history(params.network, params.steam64)),
   owner('POST', '/v1/networks/{network}/characters/{steam64}', ({ store, params, body, actor }) => store.serial(() => store.setState(params.network, params.steam64, body, actor))),
+  owner('POST', '/v1/networks/{network}/transfers/{transfer}/settle', ({ store, params, body, actor }) => store.serial(() => store.forceSettle(params.network, params.transfer, body, actor))),
   owner('POST', '/v1/networks/{network}/send', ({ store, params, body, actor }) => store.serial(() => store.send(params.network, String(body?.steamId ?? ''), String(body?.to ?? ''), actor))),
   owner('POST', '/v1/networks/{network}/routes', ({ store, params, body }) => store.serial(() => store.saveRoute(params.network, body))),
   owner('DELETE', '/v1/networks/{network}/routes/{route}', ({ store, params }) => store.serial(() => store.removeRoute(params.network, params.route))),
@@ -135,7 +136,7 @@ export async function createApi(config, { now = Date.now, log = console.error, c
   const client = given ?? new MongoClient(config.mongoUrl, { serverSelectionTimeoutMS: 10000, appName: 'highwatch-travel-api' });
   if (!given) await client.connect();
   const db = client.db(config.dbName);
-  const store = await new TravelStore(db, { now }).init();
+  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto' }).init();
   const consoleOn = config.console !== false;
   const logLine = fields => log(JSON.stringify({ at: iso(Date.now()), ...fields }));
 
@@ -262,8 +263,23 @@ export async function createApi(config, { now = Date.now, log = console.error, c
     }
   });
 
+  // The reconciler: at start, then every reconcileMs. Each repair is one log line with ids only.
+  const reconcile = async () => {
+    try {
+      const { repaired, conflicts } = await store.serial(() => store.reconcile({ graceMs: config.reconcileGraceMs ?? RECONCILE_GRACE_MS }));
+      for (const r of repaired) logLine({ msg: 'Repaired a half-settled trip.', ...r });
+      for (const c of conflicts) logLine({ msg: 'A committed trip disagrees with its character and was left alone. Force-settle it (README, "Settle a stuck trip").', ...c });
+      return { repaired, conflicts };
+    } catch (error) { logLine({ msg: 'The reconciler could not run.', error: error?.name ?? 'Error', code: typeof error?.code === 'number' ? error.code : undefined }); return null; }
+  };
+  await reconcile();
+  const reconcileMs = config.reconcileMs ?? 60000;
+  const reconcileTimer = reconcileMs > 0 ? setInterval(reconcile, reconcileMs) : null;
+  if (reconcileTimer?.unref) reconcileTimer.unref();
+
   let closing = null;
   return {
+    reconcile,
     server, store, db, client, version: VERSION,
     listen: (port = config.port, host = config.host) => new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -272,6 +288,7 @@ export async function createApi(config, { now = Date.now, log = console.error, c
     close: () => {
       if (closing) return closing;
       closing = (async () => {
+        if (reconcileTimer) clearInterval(reconcileTimer);
         store.closeWaiters();
         await new Promise(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
         await store.tail.catch(() => {});
@@ -289,6 +306,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const at = await api.listen();
     const where = `${at.family === 'IPv6' ? `[${at.address}]` : at.address}:${at.port}`;
     console.log(`Highwatch Travel API ${VERSION} listening on ${where}, database ${config.dbName}. ${config.console ? `Console at http://${where}/console/.` : 'Console off.'} No keys, tokens or bodies are logged.`);
+    if (api.store.transactions) console.log(`Transactions on (replica set ${api.store.replicaSet || 'mongos'}): a trip's transfer, character and ledger row are written together.`);
+    else console.log('WARNING: transactions are unavailable, because MongoDB is a standalone server and not a replica set. A trip writes its transfer, character and ledger row one after another, and the reconciler repairs a trip a crash left half settled. Run MongoDB as a single-node replica set to close that window: docs/mongodb-setup.md, "Replica set".');
     const stop = async () => { const t = setTimeout(() => process.exit(1), 10000); t.unref(); try { await api.close(); } finally { process.exit(0); } };
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

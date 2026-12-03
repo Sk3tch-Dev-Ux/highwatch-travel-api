@@ -184,6 +184,11 @@ WantedBy=multi-user.target
 
 Then `sudo systemctl enable --now highwatch-travel`.
 
+**Run MongoDB as a replica set** (a single node is enough, [docs/mongodb-setup.md, Replica set](docs/mongodb-setup.md#replica-set)).
+The API then writes a trip's transfer, character and ledger row in one transaction. On a standalone server it says at
+start that transactions are unavailable, still runs, and repairs what a crash left half written with its
+reconciler, at start and every minute; each repair is one log line.
+
 **Run one API process per database.** It holds waiting game servers and its write queue in memory. Two processes
 on one database stay safe (MongoDB still lets only one claim win), but game servers would wait longer for news.
 
@@ -224,6 +229,24 @@ npm run admin -- character release <network> <steam64> [home server]
 npm run admin -- send <network> <steam64> <server>        # its home server runs the trip
 ```
 
+### Settle a stuck trip
+
+A trip normally ends on its own: the destination claims it, or after 15 minutes the server it left takes it back. When
+neither can happen (a server that will never come back, a claim staff know landed), settle it by hand:
+
+```sh
+npm run admin -- character show <network> <steam64>       # the trip's id is in "transfers"
+npm run admin -- transfer settle <network> <transfer> source "Livonia was retired"
+npm run admin -- transfer settle <network> <transfer> destination "built on Livonia, claim answer lost"
+```
+
+`source` gives the character back to the server it left, `destination` lands it where it was going. A reason is
+required; it goes in the audit and the ledger with who did it. The owner API does the same:
+`POST /v1/networks/:id/transfers/:transfer/settle {to, reason}`. Only settle a trip when you know where the character
+really is: settling it to one side means the other side can no longer claim it.
+
+`npm run admin -- reconcile` runs the reconciler once by hand (the API runs it every minute).
+
 ## Security
 
 - Server keys are stored as SHA-256 hashes; the API cannot show a key again. A leaked key:
@@ -240,7 +263,9 @@ npm run admin -- send <network> <steam64> <server>        # its home server runs
 
 `npm test` runs the suite against a real MongoDB, on a throwaway database per test that is dropped afterwards
 (`TRAVEL_TEST_MONGO_URL`, default `mongodb://127.0.0.1:27017`, needs a server without authentication or a user that
-may create and drop databases). The tests include claims racing from two processes, and a check that
+may create and drop databases). Point it at a single-node replica set (docs/mongodb-setup.md, "For tests or a lab")
+to run the transaction tests too; on a standalone server they are skipped. The tests include claims racing from two
+processes, and a check that
 `docs/openapi.yaml` describes exactly the routes `src/server.mjs` answers.
 
 The console is plain JavaScript modules and CSS in `console/`, with no build step and no dependency: edit a file and

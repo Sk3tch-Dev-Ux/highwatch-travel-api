@@ -6,10 +6,14 @@
 // and a stored snapshot can be claimed exactly once. That one rule stops duplicated and lost characters, whatever
 // order crashes and reconnects happen in. The protocol is in docs/api.md.
 //
-// How the rule holds on MongoDB, without multi-document transactions (so a single standalone mongod is enough):
+// How the rule holds on MongoDB:
 // - Every state change of a transfer or a character is one conditional update (`{_id, state: 'committed'}` and so
 //   on). Of two callers, exactly one sees modifiedCount 1; the other is refused and must not build the character.
 // - A unique partial index on transfers {network, steamId} where `live` is true allows one live trip per character.
+// - A change of where a character is (the transfer, the character and its ledger row) is one transaction when
+//   MongoDB is a replica set (a single-node one is enough, docs/mongodb-setup.md). A crash then leaves all of it or
+//   none. On a standalone mongod there are no transactions: the writes go in turn, and reconcile() repairs a trip a
+//   crash left half settled, at start and every minute.
 // - Inside this process every write runs through `serial()`, so reads that decide a write never interleave with
 //   another write, and ledger sequence numbers are inserted in order (a reader's cursor never skips one).
 // Run one API process per database. Long-polls wait in memory, and the serial queue is per process.
@@ -56,6 +60,13 @@ export const ROUTES_MAX = 64;
 export const BOARD_ROW_MAX = 900;
 const HELD_MAX = 200;
 const LIVE = ['reserved', 'committed'];
+// The reconciler leaves a disagreement alone until it is this old, so it never races a write still on its way (from
+// another process, or the travel-admin CLI).
+export const RECONCILE_GRACE_MS = 30000;
+// How far back the first reconcile after a start looks for a character write with no ledger row.
+const RECONCILE_LOOKBACK_MS = 24 * 3600000;
+const RECONCILE_BATCH = 2000;
+const REASON_CHARS = 200;
 
 const str = v => typeof v === 'string' ? v : '';
 const iso = v => v === null || v === undefined ? '' : new Date(v).toISOString();
@@ -78,8 +89,15 @@ export const hashKey = key => createHash('sha256').update(str(key)).digest('hex'
 const charId = (network, steamId) => `${network}:${steamId}`;
 
 export class TravelStore {
-  constructor(db, { now = Date.now } = {}) {
+  // `transactions`: 'auto' uses them when MongoDB can (a replica set or mongos); false never does (tests of the
+  // standalone path). `client` is the MongoClient a transaction's session comes from.
+  constructor(db, { now = Date.now, client = null, transactions = 'auto' } = {}) {
     this.db = db; this.now = now;
+    this.client = client ?? db?.client ?? null;
+    this.wantTransactions = transactions;
+    this.transactions = false;
+    this.replicaSet = '';
+    this.reconciledAt = 0;
     const c = name => db.collection(name);
     this.c = { servers: c('servers'), networks: c('networks'), members: c('members'), characters: c('characters'), ledger: c('ledger'), transfers: c('transfers'), parts: c('parts'), queue: c('queue'), routes: c('routes'), held: c('held'), counters: c('counters'), audit: c('audit') };
     // server id -> set of resolvers waiting on its inbox.
@@ -90,12 +108,53 @@ export class TravelStore {
   // One write at a time in this process: see the header.
   serial(fn) { const run = this.tail.then(() => fn()); this.tail = run.catch(() => {}); return run; }
 
+  // Whether this MongoDB runs transactions: a replica set member (even a single node) or a mongos. A standalone
+  // mongod does not.
+  async detectTransactions() {
+    let hello = null;
+    try { hello = await this.db.command({ hello: 1 }); } catch { try { hello = await this.db.command({ isMaster: 1 }); } catch { hello = null; } }
+    this.replicaSet = typeof hello?.setName === 'string' ? hello.setName : '';
+    const capable = !!hello && (!!this.replicaSet || hello.msg === 'isdbgrid') && Number.isFinite(hello.logicalSessionTimeoutMinutes);
+    this.transactions = this.wantTransactions !== false && capable && typeof this.client?.startSession === 'function';
+    return this.transactions;
+  }
+
+  // A transaction cannot create a collection on every MongoDB version, so the ones it writes exist beforehand.
+  async ensureCollections() {
+    let have;
+    try { have = new Set((await this.db.listCollections({}, { nameOnly: true }).toArray()).map(x => x.name)); } catch { return; }
+    for (const name of Object.keys(this.c)) {
+      if (have.has(name)) continue;
+      try { await this.db.createCollection(name); } catch (error) { if (error?.code !== 48) throw error; }
+    }
+  }
+
+  // One change of where a character is, as one unit. On a replica set `fn` runs in a transaction (and may run again
+  // when MongoDB asks for a retry), so it writes only through `tx` and leaves waking inboxes to `tx.wakes`, which go
+  // out once the transaction is committed. On a standalone mongod `fn` runs once, write by write.
+  async atomic(fn) {
+    const tx = { session: undefined, wakes: new Set() };
+    if (!this.transactions) { const out = await fn(tx); this.flush(tx); return out; }
+    const session = this.client.startSession();
+    try {
+      const out = await session.withTransaction(async s => { tx.session = s; tx.wakes.clear(); return fn(tx); }, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority', j: true } });
+      this.flush(tx);
+      return out;
+    } finally { await session.endSession(); }
+  }
+  flush(tx) { for (const s of tx.wakes) this.wake(s); tx.wakes.clear(); }
+  // Options for one operation that is part of `tx`.
+  o(tx, extra = {}) { return tx?.session ? { ...extra, session: tx.session } : extra; }
+
   async init() {
     const { c } = this;
+    await this.ensureCollections();
     await Promise.all([
       c.servers.createIndex({ keyHash: 1 }, { unique: true }),
       c.members.createIndex({ network: 1 }),
       c.characters.createIndex({ network: 1, updatedAt: -1 }),
+      c.characters.createIndex({ network: 1, state: 1 }),
+      c.transfers.createIndex({ network: 1, state: 1, createdAt: 1 }),
       c.ledger.createIndex({ network: 1, seq: 1 }, { unique: true }),
       c.ledger.createIndex({ network: 1, steamId: 1, seq: -1 }),
       c.transfers.createIndex({ network: 1, steamId: 1 }, { unique: true, partialFilterExpression: { live: true }, name: 'one_live_trip' }),
@@ -111,10 +170,11 @@ export class TravelStore {
       c.held.createIndex({ network: 1, steamId: 1, _id: -1 }),
       c.audit.createIndex({ network: 1, at: -1 }),
     ]);
+    await this.detectTransactions();
     return this;
   }
 
-  async next(name) { const d = await this.c.counters.findOneAndUpdate({ _id: name }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' }); return d.seq; }
+  async next(name, tx = null) { const d = await this.c.counters.findOneAndUpdate({ _id: name }, { $inc: { seq: 1 } }, this.o(tx, { upsert: true, returnDocument: 'after' })); return d.seq; }
 
   // --- servers and their keys -------------------------------------------------------------------------
   // A server key is shown once, when the server is added or its key rotated. Only its SHA-256 is stored.
@@ -207,30 +267,38 @@ export class TravelStore {
   }
   online(m) { return !!m.beatAt && this.now() - m.beatAt < BEAT_STALE_MS; }
   async character(network, steamId) { return await this.c.characters.findOne({ _id: charId(network, steamId) }); }
-  // Writes the character and appends one ledger row. Only ever called inside serial(), so ledger rows are inserted
-  // in sequence order and a reader's cursor never jumps a row that is not written yet.
-  async setCharacter(network, steamId, name, state, home, transfer, reason, toServer = '') {
+  // Writes the character and appends one ledger row, as part of `tx` (see atomic). Only ever called inside serial(),
+  // so ledger rows are inserted in sequence order and a reader's cursor never jumps a row that is not written yet.
+  // With `expect`, the write happens only while the record still matches it (and never creates one): false when it
+  // did not, and then no ledger row is written either.
+  async setCharacter(network, steamId, name, state, home, transfer, reason, toServer = '', tx = null, expect = null) {
     const at = this.now();
     const set = { network, steamId, state, home, transfer, updatedAt: at };
     // A name only replaces the stored one when given; a new record without one starts with ''. (MongoDB refuses an
     // empty $setOnInsert, so it is only sent when it has something.)
     const update = { $set: set };
     if (name) set.name = name;
-    else update.$setOnInsert = { name: '' };
-    await this.c.characters.updateOne({ _id: charId(network, steamId) }, update, { upsert: true });
-    const seq = await this.next(`ledger:${network}`);
-    await this.c.ledger.insertOne({ _id: `${network}:${seq}`, network, seq, steamId, state, home, toServer, reason, at });
-    // Every member mirrors the ledger, so each one is woken with the change.
-    for (const r of await this.c.members.find({ network }, { projection: { _id: 1 } }).toArray()) this.wake(r._id);
+    else if (!expect) update.$setOnInsert = { name: '' };
+    const r = await this.c.characters.updateOne({ ...(expect ?? {}), _id: charId(network, steamId) }, update, this.o(tx, { upsert: !expect }));
+    if (expect && !r.matchedCount) return false;
+    await this.appendLedger(network, steamId, state, home, toServer, reason, at, tx);
+    return true;
   }
-  async transfer(id) {
+  // One ledger row. Every member mirrors the ledger, so each one is woken with the change.
+  async appendLedger(network, steamId, state, home, toServer, reason, at, tx = null) {
+    const seq = await this.next(`ledger:${network}`, tx);
+    await this.c.ledger.insertOne({ _id: `${network}:${seq}`, network, seq, steamId, state, home, toServer, reason, at }, this.o(tx));
+    const members = (await this.c.members.find({ network }, this.o(tx, { projection: { _id: 1 } })).toArray()).map(r => r._id);
+    if (tx) for (const id of members) tx.wakes.add(id); else for (const id of members) this.wake(id);
+  }
+  async transfer(id, tx = null) {
     if (!TRANSFER_ID.test(str(id))) throw refuse(400, 'Invalid transfer.', 'invalid', 'transfer');
-    const t = await this.c.transfers.findOne({ _id: id });
+    const t = await this.c.transfers.findOne({ _id: id }, this.o(tx));
     if (!t) throw refuse(404, 'Unknown transfer.', 'unknownTransfer');
     return t;
   }
-  async settleTransfer(id, fromState, set) {
-    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '' } });
+  async settleTransfer(id, fromState, set, tx = null) {
+    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '' } }, this.o(tx));
     return r.modifiedCount === 1;
   }
   // Reservations past their time lapse; committed transfers nobody claimed only become reclaimable (the ledger keeps
@@ -238,7 +306,7 @@ export class TravelStore {
   async sweep() {
     const now = this.now();
     for (const t of await this.c.transfers.find({ state: 'reserved', expiresAt: { $lt: now } }, { projection: { _id: 1 } }).toArray()) {
-      if (await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' })) await this.c.parts.deleteMany({ transfer: t._id });
+      await this.atomic(async tx => { if (await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' }, tx)) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); });
     }
     await this.c.queue.deleteMany({ at: { $lt: now - QUEUE_KEEP_MS } });
   }
@@ -369,7 +437,7 @@ export class TravelStore {
     if (existing) return { steamId: p.steamId, state: existing.state, home: existing.home, created: false };
     const settings = (await this.c.networks.findOne({ _id: m.network }))?.settings ?? {};
     if (settings.startServer && settings.startServer !== server.id) throw failure(409, 'New characters start on the network start server.', 'startServer');
-    await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen');
+    await this.atomic(tx => this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx));
     return { steamId: p.steamId, state: 'home', home: server.id, created: true };
   }
 
@@ -382,9 +450,12 @@ export class TravelStore {
     const routeId = await this.routeFor(m, server, p, p.steamId);
     // A vehicle route runs between vehicle terminals and takes cars only (owner, 2026-10-24): nobody goes on foot.
     if (routeId && (await this.route(m.network, routeId))?.vehicles) throw failure(409, 'This is a vehicle route. Drive up to its vehicle terminal.', 'vehicleOnly');
-    const id = await this.insertTransfer(m, server, dest, { steamId: p.steamId, name: clean(p.name, 64), route: routeId, kind: 'character', group: null });
-    // A character the ledger never saw lives here from now on, so the commit has a record to move.
-    if (!c) await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen');
+    const id = await this.atomic(async tx => {
+      const made = await this.insertTransfer(m, server, dest, { steamId: p.steamId, name: clean(p.name, 64), route: routeId, kind: 'character', group: null }, tx);
+      // A character the ledger never saw lives here from now on, so the commit has a record to move.
+      if (!c) await this.setCharacter(m.network, p.steamId, clean(p.name, 64), 'home', server.id, '', 'first seen', '', tx);
+      return made;
+    });
     return { transferId: id, expiresAt: iso(this.now() + RESERVE_MS), partChars: PART_CHARS, partsMax: PARTS_MAX };
   }
   // The destination must be in the network, open, online, on the same Terje settings, with room for `seats`.
@@ -422,12 +493,12 @@ export class TravelStore {
     }
     return r.id;
   }
-  async insertTransfer(m, server, dest, { steamId, name, route, kind, group }) {
+  async insertTransfer(m, server, dest, { steamId, name, route, kind, group }, tx = null) {
     const id = randomBytes(12).toString('hex');
     const now = this.now();
     try {
       // `live` and the unique partial index allow one reserved or committed trip per character, across processes too.
-      await this.c.transfers.insertOne({ _id: id, network: m.network, steamId, name, fromServer: server.id, toServer: dest._id, state: 'reserved', live: true, createdAt: now, committedAt: null, expiresAt: now + RESERVE_MS, settledAt: null, settledBy: '', parts: 0, length: 0, sha256: '', destToken: '', backToken: '', reason: '', route, kind, group, groupReady: false });
+      await this.c.transfers.insertOne({ _id: id, network: m.network, steamId, name, fromServer: server.id, toServer: dest._id, state: 'reserved', live: true, createdAt: now, committedAt: null, expiresAt: now + RESERVE_MS, settledAt: null, settledBy: '', parts: 0, length: 0, sha256: '', destToken: '', backToken: '', reason: '', route, kind, group, groupReady: false }, this.o(tx));
     } catch (error) {
       if (error?.code === 11000) throw failure(409, 'This character is already travelling.', 'transit', steamId);
       throw error;
@@ -458,15 +529,20 @@ export class TravelStore {
     if (p?.vehicle === true && routeId && !vehicleRoute) throw failure(409, 'This route does not take vehicles. Use a vehicle terminal.', 'noVehicles');
     if (p?.vehicle !== true && vehicleRoute) throw failure(409, 'This is a vehicle route. Drive up to its vehicle terminal.', 'vehicleOnly');
     const group = randomBytes(12).toString('hex');
-    const made = [];
+    // In a transaction a refusal leaves nothing behind; without one, what was inserted is cancelled again.
+    let made = [];
     try {
-      for (const x of members) made.push({ steamId: x.steamId, transferId: await this.insertTransfer(m, server, dest, { steamId: x.steamId, name: x.name, route: routeId, kind: 'character', group }) });
-      if (p?.vehicle === true) made.push({ steamId: `v${group}`, transferId: await this.insertTransfer(m, server, dest, { steamId: `v${group}`, name: 'Vehicle', route: routeId, kind: 'vehicle', group }), vehicle: true });
+      made = await this.atomic(async tx => {
+        made = [];
+        for (const x of members) made.push({ steamId: x.steamId, transferId: await this.insertTransfer(m, server, dest, { steamId: x.steamId, name: x.name, route: routeId, kind: 'character', group }, tx) });
+        if (p?.vehicle === true) made.push({ steamId: `v${group}`, transferId: await this.insertTransfer(m, server, dest, { steamId: `v${group}`, name: 'Vehicle', route: routeId, kind: 'vehicle', group }, tx), vehicle: true });
+        for (const x of members) if (!known.get(x.steamId)) await this.setCharacter(m.network, x.steamId, x.name, 'home', server.id, '', 'first seen', '', tx);
+        return made;
+      });
     } catch (error) {
-      for (const t of made) if (await this.settleTransfer(t.transferId, 'reserved', { state: 'cancelled', reason: 'the party could not reserve' })) await this.c.parts.deleteMany({ transfer: t.transferId });
+      if (!this.transactions) for (const t of made) if (await this.settleTransfer(t.transferId, 'reserved', { state: 'cancelled', reason: 'the party could not reserve' })) await this.c.parts.deleteMany({ transfer: t.transferId });
       throw error;
     }
-    for (const x of members) if (!known.get(x.steamId)) await this.setCharacter(m.network, x.steamId, x.name, 'home', server.id, '', 'first seen');
     const vehicle = made.find(t => t.vehicle);
     return { group, transfers: made.filter(t => !t.vehicle).map(({ steamId, transferId }) => ({ steamId, transferId })), vehicleTransferId: vehicle?.transferId ?? '', vehicleId: vehicle?.steamId ?? '', expiresAt: iso(this.now() + RESERVE_MS), partChars: PART_CHARS, partsMax: PARTS_MAX };
   }
@@ -480,10 +556,13 @@ export class TravelStore {
     for (const t of all) {
       const was = t.state;
       if (was !== 'reserved' && was !== 'committed') continue;
-      if (!(await this.settleTransfer(t._id, was, { state: 'cancelled', reason: 'the party trip was called off' }))) continue;
-      await this.c.parts.deleteMany({ transfer: t._id });
-      if (was === 'committed' && t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', 'trip called off');
-      cancelled++;
+      const done = await this.atomic(async tx => {
+        if (!(await this.settleTransfer(t._id, was, { state: 'cancelled', reason: 'the party trip was called off' }, tx))) return false;
+        await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+        if (was === 'committed' && t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', 'trip called off', '', tx);
+        return true;
+      });
+      if (done) cancelled++;
     }
     return { ok: true, cancelled };
   }
@@ -521,21 +600,24 @@ export class TravelStore {
     }
     const now = this.now();
     const sha256 = createHash('sha256').update(text).digest('hex');
-    const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { state: 'committed', committedAt: now, expiresAt: now + TRANSIT_MS, parts: parts.length, length: bytes, sha256, destToken: token(), backToken: token() } });
-    if (r.modifiedCount !== 1) throw refuse(409, 'This transfer changed while committing.', 'changed');
-    if (!vehicle) await this.setCharacter(t.network, t.steamId, t.name, 'transit', server.id, t._id, 'departed', t.toServer);
-    // A party is shown to the destination only when every transfer in it is committed, and together.
-    let groupReady = !t.group;
-    if (t.group && !(await this.c.transfers.countDocuments({ group: t.group, state: { $ne: 'committed' } }))) {
-      await this.c.transfers.updateMany({ group: t.group }, { $set: { groupReady: true } });
-      groupReady = true;
-    }
-    if (groupReady) this.wake(t.toServer);
+    const groupReady = await this.atomic(async tx => {
+      const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { state: 'committed', committedAt: now, expiresAt: now + TRANSIT_MS, parts: parts.length, length: bytes, sha256, destToken: token(), backToken: token() } }, this.o(tx));
+      if (r.modifiedCount !== 1) throw refuse(409, 'This transfer changed while committing.', 'changed');
+      if (!vehicle) await this.setCharacter(t.network, t.steamId, t.name, 'transit', server.id, t._id, 'departed', t.toServer, tx);
+      // A party is shown to the destination only when every transfer in it is committed, and together.
+      let ready = !t.group;
+      if (t.group && !(await this.c.transfers.countDocuments({ group: t.group, state: { $ne: 'committed' } }, this.o(tx)))) {
+        await this.c.transfers.updateMany({ group: t.group }, { $set: { groupReady: true } }, this.o(tx));
+        ready = true;
+      }
+      if (ready) tx.wakes.add(t.toServer);
+      return ready;
+    });
     return { ok: true, transferId: t._id, sha256, expiresAt: iso(now + TRANSIT_MS), groupReady };
   }
   async cancel(server, id) {
     const t = await this.ownTransfer(server, id, 'reserved');
-    if (await this.settleTransfer(t._id, 'reserved', { state: 'cancelled', reason: 'cancelled by the source' })) await this.c.parts.deleteMany({ transfer: t._id });
+    await this.atomic(async tx => { if (await this.settleTransfer(t._id, 'reserved', { state: 'cancelled', reason: 'cancelled by the source' }, tx)) await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); });
     return { ok: true };
   }
   // The snapshot download. Only the right token for the right side: the destination's while committed, the
@@ -562,18 +644,23 @@ export class TravelStore {
     if (asReturn && t.expiresAt >= this.now()) throw failure(409, 'The destination still has time to claim this character.', 'notExpired');
     if (Number.isInteger(p?.length) && p.length !== t.length) throw failure(409, 'The snapshot you hold is not the one committed.', 'length');
     if (!asReturn && t.group && !t.groupReady) throw failure(409, 'The rest of the party has not left yet.', 'notReady');
-    // A claim that lost says who won it (`who`): a server whose first claim answer was lost asks again and must
-    // tell its own win from the source taking the character or vehicle back (mod 0.8.0 on, FA-TRAVEL-06).
-    if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }))) {
-      const now = await this.transfer(id);
-      throw failure(409, `This transfer is ${now.state}; do not build the character.`, 'claimed', now.settledBy ?? '');
-    }
-    if (t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', asReturn ? 'returned' : 'arrived');
-    await this.c.parts.deleteMany({ transfer: t._id });
     // Held luggage: classes this server has no config for, so they could not be built. Kept, never deleted.
     const held = new Map();
     for (const cl of (Array.isArray(p?.held) ? p.held : []).slice(0, HELD_MAX)) if (CLASS_NAME.test(str(cl))) held.set(cl, (held.get(cl) ?? 0) + 1);
-    for (const [className, count] of held) await this.c.held.insertOne({ _id: await this.next('held'), network: t.network, steamId: t.steamId, transfer: t._id, server: server.id, className, count, at: this.now(), releasedAt: null });
+    // The claim, the character's new home, its ledger row and the held luggage are one unit (see atomic).
+    const won = await this.atomic(async tx => {
+      if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }, tx))) return false;
+      if (t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', asReturn ? 'returned' : 'arrived', '', tx);
+      await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+      for (const [className, count] of held) await this.c.held.insertOne({ _id: await this.next('held', tx), network: t.network, steamId: t.steamId, transfer: t._id, server: server.id, className, count, at: this.now(), releasedAt: null }, this.o(tx));
+      return true;
+    });
+    // A claim that lost says who won it (`who`): a server whose first claim answer was lost asks again and must
+    // tell its own win from the source taking the character or vehicle back (mod 0.8.0 on, FA-TRAVEL-06).
+    if (!won) {
+      const now = await this.transfer(id);
+      throw failure(409, `This transfer is ${now.state}; do not build the character.`, 'claimed', now.settledBy ?? '');
+    }
     return { ok: true, home: server.id };
   }
   // Global chat: queued for every other member of the network.
@@ -706,14 +793,123 @@ export class TravelStore {
     await this.netOrFail(id);
     if (!STEAM64.test(str(steamId))) throw refuse(400, 'Invalid Steam64.', 'invalid', 'steamId');
     const c = await this.character(id, steamId);
-    if (c?.state === 'transit') throw refuse(409, 'This character is travelling. Wait for it to land or return.', 'transit');
+    // In transit on a live trip: wait, or force-settle the trip. In transit on a trip that already settled (a crash
+    // between the two writes on a standalone mongod): staff may put it right here.
+    if (c?.state === 'transit') {
+      const t = c.transfer ? await this.c.transfers.findOne({ _id: c.transfer }, { projection: { state: 1 } }) : null;
+      if (t && LIVE.includes(t.state)) throw refuse(409, 'This character is travelling. Wait for it to land or return, or force-settle its trip.', 'transit');
+    }
     const state = p?.state === 'held' ? 'held' : 'home';
     const home = str(p?.home) || c?.home || '';
     if (!(await this.c.members.findOne({ _id: home, network: id }))) throw refuse(400, 'Choose a home server in this network.', 'invalid', 'home');
-    await this.setCharacter(id, steamId, c?.name ?? '', state, home, '', `${state === 'held' ? 'held' : 'set'} by ${clean(actor, 64) || 'Staff'}`);
+    await this.atomic(tx => this.setCharacter(id, steamId, c?.name ?? '', state, home, '', `${state === 'held' ? 'held' : 'set'} by ${clean(actor, 64) || 'Staff'}`, '', tx));
     const now = await this.character(id, steamId);
     return { steamId: now.steamId, name: now.name, state: now.state, home: now.home, transfer: now.transfer, updatedAt: iso(now.updatedAt) };
   }
+  // Staff settle a trip by hand, to its source or to its destination, with a reason that goes in the audit and the
+  // ledger. For a trip that cannot finish on its own: a server that will never come back, a claim staff know landed.
+  // A reserved trip has no committed snapshot and only goes back to its source. A trip that already settled, but whose
+  // character still reads in transit on it, has its character put where it settled. The destination never gets a
+  // trip settled to the source, and the other way round: the one-claim rule holds, since this is the claim.
+  async forceSettle(id, transferId, p, actor = 'Staff') {
+    await this.netOrFail(id);
+    const t = await this.transfer(transferId);
+    if (t.network !== id) throw refuse(404, 'Unknown transfer.', 'unknownTransfer');
+    const to = str(p?.to);
+    if (to !== 'source' && to !== 'destination') throw refuse(400, 'Settle it to "source" or "destination".', 'invalid', 'to');
+    const reason = clean(p?.reason, REASON_CHARS);
+    if (!reason) throw refuse(400, 'Give a reason. It goes in the audit and the ledger.', 'invalid', 'reason');
+    const who = clean(actor, 64) || 'Staff';
+    const home = to === 'source' ? t.fromServer : t.toServer;
+    const character = t.kind !== 'vehicle';
+    let state = null;
+    if (t.state === 'reserved') {
+      if (to === 'destination') throw refuse(409, 'A reserved trip has no committed snapshot. Settle it to the source.', 'notCommitted');
+      state = 'cancelled';
+    } else if (t.state === 'committed') state = to === 'source' ? 'returned' : 'landed';
+    else {
+      const c = character ? await this.character(t.network, t.steamId) : null;
+      const where = t.state === 'landed' ? (t.settledBy || t.toServer) : t.fromServer;
+      if (!c || c.state !== 'transit' || c.transfer !== t._id) throw refuse(409, `This trip is already ${t.state}.`, 'settled');
+      if (where !== home) throw refuse(409, `This trip already ${t.state}, on ${where}. Its character can only be put there.`, 'settled');
+    }
+    if (character) {
+      const c = await this.character(t.network, t.steamId);
+      if (c?.state === 'held') throw refuse(409, 'Staff hold this character. Release it first.', 'held');
+    }
+    const note = `forced by ${who}: ${reason}`;
+    await this.atomic(async tx => {
+      if (state) {
+        if (!(await this.settleTransfer(t._id, t.state, { state, settledBy: home, reason: note, forced: true }, tx))) throw refuse(409, 'This trip changed while settling it. Look at it again.', 'changed');
+        await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
+      }
+      // The character goes where the trip settled, from wherever a half-written trip left it.
+      if (character) await this.setCharacter(t.network, t.steamId, t.name, 'home', home, '', `${to === 'source' ? 'returned' : 'arrived'}, ${note}`, '', tx);
+      await this.c.audit.insertOne({ _id: await this.next('audit', tx), network: id, server: '', staffId: '', staffName: who, action: 'transfer.settle', detail: { transfer: t._id, steamId: t.steamId, to, home, was: t.state, reason }, at: this.now() }, this.o(tx));
+      tx.wakes.add(t.fromServer); tx.wakes.add(t.toServer);
+    });
+    const now = await this.transfer(t._id);
+    const c = character ? await this.character(t.network, t.steamId) : null;
+    return { transfer: { id: now._id, state: now.state, settledBy: now.settledBy, reason: now.reason }, character: c ? { steamId: c.steamId, name: c.name, state: c.state, home: c.home, transfer: c.transfer, updatedAt: iso(c.updatedAt) } : null };
+  }
+
+  // Repairs what a crash between two writes left behind on a standalone mongod (on a replica set those writes are one
+  // transaction, and this finds nothing). Runs at start and every minute, inside serial(). Leaves alone anything
+  // younger than graceMs, so it never races a write still on its way. Every repair is conditional on what it read,
+  // and is returned so the caller can log it.
+  async reconcile({ graceMs = RECONCILE_GRACE_MS } = {}) {
+    const now = this.now(), before = now - graceMs;
+    const repaired = [], conflicts = [];
+    const since = this.reconciledAt ? this.reconciledAt - graceMs : now - RECONCILE_LOOKBACK_MS;
+    for (const n of await this.c.networks.find({}, { projection: { _id: 1 } }).toArray()) {
+      const network = n._id;
+      // 1. In transit on a trip that is no longer live: the trip settled (or was called off) and the character write
+      //    after it never happened. The character goes where the trip ended.
+      for (const c of await this.c.characters.find({ network, state: 'transit' }).limit(RECONCILE_BATCH).toArray()) {
+        const t = c.transfer ? await this.c.transfers.findOne({ _id: c.transfer }) : null;
+        if (t && LIVE.includes(t.state)) continue;
+        if (t && (t.settledAt ?? 0) >= before) continue;
+        if (!t && c.updatedAt >= before) continue;
+        const home = !t ? c.home : t.state === 'landed' ? (t.settledBy || t.toServer) : t.fromServer;
+        const reason = !t ? 'trip gone (repaired)' : t.state === 'landed' ? 'arrived (repaired)' : t.state === 'returned' ? 'returned (repaired)' : 'trip called off (repaired)';
+        if (await this.atomic(tx => this.setCharacter(network, c.steamId, '', 'home', home, '', reason, '', tx, { state: 'transit', transfer: c.transfer }))) repaired.push({ kind: 'character', network, steamId: c.steamId, transfer: c.transfer, home, reason });
+      }
+      // 2. A committed trip whose character never moved to transit: the commit wrote the trip and stopped. The trip
+      //    is committed, the destination may already hold it, so the character is in transit on it.
+      for (const t of await this.c.transfers.find({ network, state: 'committed', committedAt: { $lt: before } }).limit(RECONCILE_BATCH).toArray()) {
+        if (t.kind === 'vehicle') continue;
+        const c = await this.character(network, t.steamId);
+        if (c?.state === 'transit' && c.transfer === t._id) continue;
+        if (c && c.state === 'home' && c.home === t.fromServer && c.updatedAt < before) {
+          if (await this.atomic(tx => this.setCharacter(network, t.steamId, '', 'transit', t.fromServer, t._id, 'departed (repaired)', t.toServer, tx, { state: 'home', home: t.fromServer, updatedAt: c.updatedAt }))) repaired.push({ kind: 'character', network, steamId: t.steamId, transfer: t._id, home: t.fromServer, reason: 'departed (repaired)' });
+        } else conflicts.push({ network, steamId: t.steamId, transfer: t._id, state: c?.state ?? 'none', home: c?.home ?? '' });
+      }
+      // 3. A party whose every transfer is committed but which was never marked ready (two writers committed its last
+      //    two members at once).
+      const groups = await this.c.transfers.distinct('group', { network, state: 'committed', groupReady: false, group: { $type: 'string' }, committedAt: { $lt: before } });
+      for (const group of groups.slice(0, RECONCILE_BATCH)) {
+        if (await this.c.transfers.countDocuments({ group, state: { $ne: 'committed' } })) continue;
+        const r = await this.c.transfers.updateMany({ group, state: 'committed', groupReady: false }, { $set: { groupReady: true } });
+        if (r.modifiedCount) {
+          const t = await this.c.transfers.findOne({ group }, { projection: { toServer: 1 } });
+          if (t) this.wake(t.toServer);
+          repaired.push({ kind: 'group', network, group });
+        }
+      }
+      // 4. A character write whose ledger row never followed: the mirrors on the game servers missed the change.
+      for (const c of await this.c.characters.find({ network, updatedAt: { $gte: since, $lt: before } }).limit(RECONCILE_BATCH).toArray()) {
+        const row = await this.c.ledger.find({ network, steamId: c.steamId }).sort({ seq: -1 }).limit(1).next();
+        if (row && row.state === c.state && row.home === c.home && row.at >= c.updatedAt) continue;
+        let to = '';
+        if (c.state === 'transit') to = (await this.c.transfers.findOne({ _id: c.transfer }, { projection: { toServer: 1 } }))?.toServer ?? '';
+        await this.atomic(tx => this.appendLedger(network, c.steamId, c.state, c.home, to, 'ledger row (repaired)', c.updatedAt, tx));
+        repaired.push({ kind: 'ledger', network, steamId: c.steamId, state: c.state, home: c.home });
+      }
+    }
+    this.reconciledAt = now;
+    return { repaired, conflicts };
+  }
+
   // --- in-game admin --------------------------------------------------------------------------------
   // The admin panel of a member server. The game server has checked `staff` against its own admin list; the network
   // must have inGameAdmin on. Routes may only be changed when they start or end on the calling server. Every change
