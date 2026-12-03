@@ -201,6 +201,22 @@ The database is the only copy of the ledger and of every character in transit. B
 [docs/mongodb-setup.md, Backups](docs/mongodb-setup.md#backups). On Windows, `scripts\windows\backup.ps1` and
 `restore.ps1` do it, and `install.ps1 -RegisterBackup` runs the backup at 04:00 every night.
 
+### After a restore
+
+A restore takes the database back to the backup. A trip that was on its way then may have landed since, but reads as
+on its way again, and a game server would build that character a second time. So right after `mongorestore`, before
+the API starts, run `npm run admin -- restored` (`restore.ps1` does it for you). It:
+
+- holds every trip that was on its way for review: no server is offered it and no claim lands it;
+- lets every unfinished reservation lapse;
+- closes every server to new trips;
+- moves the chat and send queue past what the game servers had already read.
+
+Then, for each held trip (`npm run admin -- network show`, the console, or `GET /v1/overview`, `quarantined`), find
+where the character really is and settle it: `transfer settle <network> <transfer> destination` when it was built
+there, `source` when it was not and the player is back on the server it left, or `resume` to let the trip go on as it
+was. Then open the servers: `npm run admin -- member open <network> all on`.
+
 ## Check it
 
 ```sh
@@ -245,6 +261,7 @@ neither can happen (a server that will never come back, a claim staff know lande
 npm run admin -- character show <network> <steam64>       # the trip's id is in "transfers"
 npm run admin -- transfer settle <network> <transfer> source "Livonia was retired"
 npm run admin -- transfer settle <network> <transfer> destination "built on Livonia, claim answer lost"
+npm run admin -- transfer settle <network> <transfer> resume "never arrived"   # only a trip held after a restore
 ```
 
 `source` gives the character back to the server it left, `destination` lands it where it was going. A reason is

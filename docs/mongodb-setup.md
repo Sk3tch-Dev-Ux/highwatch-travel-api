@@ -285,16 +285,18 @@ The database is the only copy of the ledger and of every character in transit. B
 mongodump --uri "mongodb://admin:PASSWORD@127.0.0.1:27017/?authSource=admin" --db highwatch_travel --gzip --archive=travel-YYYY-MM-DD.gz
 ```
 
-Restore into an empty or replaced database (stop the API first):
+Restore into an empty or replaced database (stop the API first), then hold the trips that were on their way before
+the API starts again:
 
 ```sh
 mongorestore --uri "mongodb://admin:PASSWORD@127.0.0.1:27017/?authSource=admin" --gzip --archive=travel-YYYY-MM-DD.gz --drop
+npm run admin -- restored
 ```
 
 Run the dump every night (Task Scheduler on Windows, cron on Linux) and keep a week of them somewhere other than
-the database's own disk. A restored backup brings the ledger back to the moment of the dump: a character that
-travelled after it may be listed on the server it left. Check the latest trips (`travel-admin character list`)
-after a restore.
+the database's own disk. A restored backup brings the ledger back to the moment of the dump: a trip that was
+on its way at the dump may have landed since. `travel-admin restored` holds every such trip and closes every server
+to new trips, so none is built twice (README, "After a restore").
 
 On Windows, `scripts\windows\backup.ps1` does the nightly dump with the travel user from `.env`, which may read and
 write its own database and so can dump and restore it. `install.ps1 -RegisterBackup` schedules it for 04:00, and

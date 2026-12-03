@@ -16,7 +16,7 @@ Get-ChildItem -Recurse | Unblock-File
 |---|---|
 | `install.ps1` | Installs and configures everything. Safe to run again. |
 | `run-api.ps1` | Runs the API and starts it again when it stops. The scheduled task runs it; you do not. |
-| `stop-api.ps1` | Stops the API. |
+| `stop-api.ps1` | Stops the API: asks it to stop, waits for it to finish what it is doing (`-WaitSeconds`, 20 by default), and ends it by force only if it has not. |
 | `backup.ps1` | Backs the database up into a dated folder and deletes backups older than 14 days. |
 | `restore.ps1` | Puts a backup back, after you type RESTORE. |
 | `common.ps1`, `mongo-users.mjs` | Helpers the scripts use. |
@@ -123,9 +123,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\restore.ps1 -From C:\
 ```
 
 It shows the backup, asks you to type `RESTORE`, stops the API, backs up the database as it is now (a
-`...-before-restore` folder, so a wrong restore can be undone), restores, starts the API and checks `/readyz`.
+`...-before-restore` folder, so a wrong restore can be undone), restores, runs `travel-admin restored`, starts the API
+and checks `/readyz`.
 Add `-WhatIf` to see what it would use without changing anything.
 
-A restore takes the ledger back to the moment of the backup. A character that travelled after it may be listed on
-the server it left, and that trip is gone. Look at recent trips afterwards: `npm run admin -- character list
-<network>`.
+A restore takes the ledger back to the moment of the backup. A trip that was on its way at the backup may have landed
+since, and offered again it would be built twice. So every such trip is held for review and every server is closed
+to new trips until you have looked (README, "After a restore").

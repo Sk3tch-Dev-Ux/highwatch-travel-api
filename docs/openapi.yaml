@@ -287,6 +287,25 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Doctor' }
         '401': { $ref: '#/components/responses/Refusal' }
+  /v1/shutdown:
+    post:
+      tags: [owner]
+      summary: Stops the API gracefully, from the API machine only
+      description: >-
+        For scripts/windows/stop-api.ps1, since Windows cannot send another process a stop signal. Answers 202, then
+        finishes the requests in hand and the write queue, closes MongoDB and exits. Refused (403) from any other
+        address or through a proxy (X-Forwarded-For or Forwarded present).
+      responses:
+        '202':
+          description: Stopping.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { const: stopping }
+        '401': { $ref: '#/components/responses/Refusal' }
+        '403': { $ref: '#/components/responses/Refusal' }
   /v1/metrics:
     get:
       tags: [owner]
@@ -577,7 +596,7 @@ paths:
               type: object
               required: [to, reason]
               properties:
-                to: { type: string, enum: [source, destination] }
+                to: { type: string, enum: [source, destination, resume] }
                 reason: { type: string, maxLength: 200 }
       responses:
         '200':
@@ -817,6 +836,7 @@ components:
             - changed
             - settled
             - notCommitted
+            - notQuarantined
             - held
     ModCode:
       description: The codes the mod reads. A refusal with none of its own carries its HTTP status as text ("400").

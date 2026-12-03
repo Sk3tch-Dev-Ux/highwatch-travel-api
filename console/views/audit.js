@@ -59,11 +59,13 @@ function change(a) {
   switch (a.action) {
     case 'route.save': return h('span', {}, 'Saved route ', h('strong', { text: d.name || routeName(d.route) || d.route }));
     case 'route.remove': return h('span', {}, 'Removed route ', h('strong', { text: d.name || d.route }));
-    case 'member.open': return h('span', { text: `${d.open ? 'Opened' : 'Closed'} ${serverName(d.server)} ${d.open ? 'to' : 'for'} arrivals` });
+    case 'member.open': return h('span', { text: `${d.open ? 'Opened' : 'Closed'} ${d.server === 'all' ? 'every server' : serverName(d.server)} ${d.open ? 'to' : 'for'} arrivals` });
     case 'network.startServer': return h('span', { text: d.server ? `Set the start server to ${serverName(d.server)}` : 'Let new characters start on any server' });
     case 'character.hold': return h('span', {}, 'Held ', who(d.steamId));
     case 'character.release': return h('span', {}, 'Released ', who(d.steamId), ` to ${serverName(d.home)}`);
     case 'send': return h('span', {}, 'Sent ', who(d.steamId), ` to ${serverName(d.to)}`);
+    case 'transfer.resume': return h('span', {}, 'Resumed the trip of ', who(d.steamId), ` held after a restore: ${d.reason ?? ''}`);
+    case 'restore': return h('span', { text: `Database restored: ${(d.held ?? []).length} trips held for review, ${(d.closed ?? []).length} servers closed` });
     case 'transfer.settle': return h('span', {}, 'Settled the trip of ', who(d.steamId), ` to its ${d.to === 'source' ? 'source' : 'destination'}, ${serverName(d.home)}: ${d.reason ?? ''}`);
     default: return h('span', {}, icon('alert'), ` ${a.action}`);
   }

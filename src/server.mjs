@@ -105,6 +105,9 @@ export const ROUTES = [
 
   owner('GET', '/v1/overview', async ({ store, db, config, now }) => ({ version: VERSION, ...(await store.overview()), doctor: await doctorInProcess({ db, config, now, version: VERSION }) })),
   { method: 'GET', path: '/v1/metrics', kind: 'metrics' },
+  // A graceful stop, for scripts/windows/stop-api.ps1 (Windows has no SIGTERM for another process): from this machine
+  // only, never through a proxy.
+  { method: 'POST', path: '/v1/shutdown', kind: 'shutdown' },
   owner('GET', '/v1/doctor', ({ db, config, now }) => doctorInProcess({ db, config, now, version: VERSION })),
   owner('GET', '/v1/servers', async ({ store }) => ({ servers: await store.servers() })),
   owner('POST', '/v1/servers', async ({ store, body }) => store.serial(() => store.addServer(body?.name)), 201),
@@ -137,7 +140,7 @@ for (const r of ROUTES) {
   r.names = names;
 }
 
-export async function createApi(config, { now = Date.now, log = console.error, client: given = null } = {}) {
+export async function createApi(config, { now = Date.now, log = console.error, client: given = null, onShutdown = null } = {}) {
   const client = given ?? new MongoClient(config.mongoUrl, { serverSelectionTimeoutMS: 10000, appName: 'highwatch-travel-api' });
   if (!given) await client.connect();
   const db = client.db(config.dbName);
@@ -280,6 +283,14 @@ export async function createApi(config, { now = Date.now, log = console.error, c
         if (route.redirect) { res.statusCode = 302; res.setHeader('Location', route.redirect); res.end(); return; }
         await consoleFile(req, res, route.file ?? params.file, finish); return;
       }
+      if (route.kind === 'shutdown') {
+        const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress ?? '') && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
+        if (!local || !onShutdown) throw refuse(403, 'A stop is asked from the API machine itself.', 'forbidden');
+        logLine({ msg: 'Stopping: asked by the owner.', requestId });
+        send(202, { status: 'stopping' });
+        res.once('finish', () => setImmediate(onShutdown));
+        return;
+      }
       if (route.kind === 'metrics') { finish(200, Buffer.from(await metricsText()), 'text/plain; version=0.0.4; charset=utf-8'); return; }
       if (route.kind === 'snapshot') { finish(200, await store.snapshot(params.transfer, params.token), 'application/json'); return; }
       if (route.kind === 'mod') {
@@ -378,13 +389,16 @@ export async function createApi(config, { now = Date.now, log = console.error, c
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const config = readConfig();
-    const api = await createApi(config);
+    let stop = null;
+    const api = await createApi(config, { onShutdown: () => stop?.() });
     const at = await api.listen();
     const where = `${at.family === 'IPv6' ? `[${at.address}]` : at.address}:${at.port}`;
     console.log(`Highwatch Travel API ${VERSION} listening on ${where}, database ${config.dbName}. ${config.console ? `Console at http://${where}/console/.` : 'Console off.'} No keys, tokens or bodies are logged.`);
     if (api.store.transactions) console.log(`Transactions on (replica set ${api.store.replicaSet || 'mongos'}): a trip's transfer, character and ledger row are written together.`);
     else console.log('WARNING: transactions are unavailable, because MongoDB is a standalone server and not a replica set. A trip writes its transfer, character and ledger row one after another, and the reconciler repairs a trip a crash left half settled. Run MongoDB as a single-node replica set to close that window: docs/mongodb-setup.md, "Replica set".');
-    const stop = async () => { const t = setTimeout(() => process.exit(1), 10000); t.unref(); try { await api.close(); } finally { process.exit(0); } };
+    // A stop finishes the requests in hand and the write queue, then closes MongoDB. Ten seconds at most.
+    let stopping = false;
+    stop = async () => { if (stopping) return; stopping = true; console.log('Stopping the Travel API: finishing the requests in hand.'); const t = setTimeout(() => process.exit(1), 10000); t.unref(); try { await api.close(); console.log('Stopped.'); } finally { process.exit(0); } };
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

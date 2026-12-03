@@ -70,6 +70,9 @@ export const RECONCILE_GRACE_MS = 30000;
 const RECONCILE_LOOKBACK_MS = 24 * 3600000;
 const RECONCILE_BATCH = 2000;
 const REASON_CHARS = 200;
+// After a restore the queue counter jumps this far, past any cursor a game server saved before it. Mods read the
+// cursor as a 32-bit int, so the jump is large for a night's chat and small against that range.
+const QUEUE_JUMP = 1000000;
 // setCharacter's `expect` for a record that must not exist yet.
 export const NEW = Symbol('new character');
 // A ledger reader stops at a missing sequence number (a row another writer has taken a number for and not yet
@@ -332,7 +335,7 @@ export class TravelStore {
     return t;
   }
   async settleTransfer(id, fromState, set, tx = null) {
-    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '' } }, this.w(tx));
+    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '', quarantined: '' } }, this.w(tx));
     return r.modifiedCount === 1;
   }
   // Reservations past their time lapse; committed transfers nobody claimed only become reclaimable (the ledger keeps
@@ -395,7 +398,7 @@ export class TravelStore {
     const groups = atLeast(m.beat?.version, GROUPS_FROM);
     const arrivals = [];
     // A party's transfers wait here until every one of them is committed (groupReady).
-    for (const t of await this.c.transfers.find({ toServer: server.id, state: 'committed', $or: [{ group: { $in: [null, ''] } }, { groupReady: true }] }).sort({ committedAt: 1 }).toArray()) {
+    for (const t of await this.c.transfers.find({ toServer: server.id, state: 'committed', quarantined: { $ne: true }, $or: [{ group: { $in: [null, ''] } }, { groupReady: true }] }).sort({ committedAt: 1 }).toArray()) {
       const route = t.route ? await this.route(t.network, t.route) : null;
       const a = { transferId: t._id, steamId: t.steamId, name: t.name, from: t.fromServer, expiresAt: iso(t.expiresAt), expired: t.expiresAt < now, path: `/travel/snapshot/${t._id}/${t.destToken}`, length: t.length, route: t.route ?? '', landing: this.zoneOut(route?.landing, labels) };
       // A mod older than 0.6.0 reads arrivals into a class without these keys; it is never sent a party anyway.
@@ -403,7 +406,7 @@ export class TravelStore {
       arrivals.push(a);
     }
     // Committed transfers this server sent that nobody claimed in time: it may take them back.
-    const returns = (await this.c.transfers.find({ fromServer: server.id, state: 'committed', expiresAt: { $lt: now } }).sort({ committedAt: 1 }).toArray())
+    const returns = (await this.c.transfers.find({ fromServer: server.id, state: 'committed', quarantined: { $ne: true }, expiresAt: { $lt: now } }).sort({ committedAt: 1 }).toArray())
       .map(t => ({ transferId: t._id, steamId: t.steamId, name: t.name, to: t.toServer }));
     const queue = (await this.c.queue.find({ server: server.id, _id: { $gt: after } }).sort({ _id: 1 }).limit(200).toArray()).map(r => ({ id: r._id, kind: r.kind, ...r.body }));
     const topDoc = await this.c.ledger.find({ network: m.network }).sort({ seq: -1 }).limit(1).next();
@@ -746,7 +749,7 @@ export class TravelStore {
     // A settled trip's kept copy answers the winning side's own token only: the destination's for an arrival, the
     // source's for a return. The other side's token is spent.
     if (this.keptLive(t)) { if (tok === this.winnerToken(t)) return this.joined(t._id); throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot'); }
-    if (t.state !== 'committed') throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
+    if (t.state !== 'committed' || t.quarantined) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
     const dest = tok === t.destToken, back = tok === t.backToken && t.expiresAt < this.now();
     if (!dest && !back) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
     return this.joined(t._id);
@@ -797,6 +800,7 @@ export class TravelStore {
   // The source asks to take an unclaimed character back. Gives it the download path for its own snapshot.
   async reclaim(server, id) {
     const t = await this.ownTransfer(server, id, 'committed');
+    if (t.quarantined) throw failure(409, 'This trip is held for review after a database restore. Staff settle it.', 'quarantined');
     if (t.expiresAt >= this.now()) throw failure(409, 'The destination still has time to claim this character.', 'notExpired');
     return { transferId: t._id, steamId: t.steamId, path: `/travel/snapshot/${t._id}/${t.backToken}`, length: t.length };
   }
@@ -809,6 +813,8 @@ export class TravelStore {
     if (asReturn && t.expiresAt >= this.now()) throw failure(409, 'The destination still has time to claim this character.', 'notExpired');
     if (Number.isInteger(p?.length) && p.length !== t.length) throw failure(409, 'The snapshot you hold is not the one committed.', 'length');
     if (!asReturn && t.group && !t.groupReady) throw failure(409, 'The rest of the party has not left yet.', 'notReady');
+    // After a restore a committed trip may already have landed; staff look first (markRestored).
+    if (t.state === 'committed' && t.quarantined) throw failure(409, 'This trip is held for review after a database restore. Do not build it; staff settle it.', 'quarantined');
     // Held luggage: classes this server has no config for, so they could not be built. Kept, never deleted.
     const held = new Map();
     for (const cl of (Array.isArray(p?.held) ? p.held : []).slice(0, HELD_MAX)) if (CLASS_NAME.test(str(cl))) held.set(cl, (held.get(cl) ?? 0) + 1);
@@ -874,7 +880,7 @@ export class TravelStore {
       const characters = { home: 0, transit: 0, held: 0 };
       for (const r of await this.c.characters.aggregate([{ $match: { network: n._id } }, { $group: { _id: '$state', n: { $sum: 1 } } }]).toArray()) characters[r._id] = r.n;
       const transfers = (await this.c.transfers.find({ network: n._id, state: { $in: LIVE } }).sort({ createdAt: 1 }).limit(200).toArray())
-        .map(t => ({ id: t._id, steamId: t.steamId, name: t.name, from: t.fromServer, to: t.toServer, route: t.route ?? '', state: t.state, kind: t.kind ?? 'character', group: t.group ?? '', createdAt: iso(t.createdAt), committedAt: iso(t.committedAt), expiresAt: iso(t.expiresAt), stuck: t.state === 'committed' && t.expiresAt < now, lapsing: t.state === 'reserved' && t.expiresAt < now }));
+        .map(t => ({ id: t._id, steamId: t.steamId, name: t.name, from: t.fromServer, to: t.toServer, route: t.route ?? '', state: t.state, kind: t.kind ?? 'character', group: t.group ?? '', createdAt: iso(t.createdAt), committedAt: iso(t.committedAt), expiresAt: iso(t.expiresAt), quarantined: !!t.quarantined, stuck: t.state === 'committed' && t.expiresAt < now, lapsing: t.state === 'reserved' && t.expiresAt < now }));
       const held = (await this.c.characters.find({ network: n._id, state: 'held' }).sort({ updatedAt: -1 }).limit(100).toArray())
         .map(c => ({ steamId: c.steamId, name: c.name, state: c.state, home: c.home, updatedAt: iso(c.updatedAt) }));
       const luggage = await this.c.held.countDocuments({ network: n._id, releasedAt: null });
@@ -989,10 +995,23 @@ export class TravelStore {
     const t = await this.transfer(transferId);
     if (t.network !== id) throw refuse(404, 'Unknown transfer.', 'unknownTransfer');
     const to = str(p?.to);
-    if (to !== 'source' && to !== 'destination') throw refuse(400, 'Settle it to "source" or "destination".', 'invalid', 'to');
+    if (to !== 'source' && to !== 'destination' && to !== 'resume') throw refuse(400, 'Settle it to "source" or "destination", or "resume" a trip held after a restore.', 'invalid', 'to');
     const reason = clean(p?.reason, REASON_CHARS);
     if (!reason) throw refuse(400, 'Give a reason. It goes in the audit and the ledger.', 'invalid', 'reason');
     const who = clean(actor, 64) || 'Staff';
+    // A trip held for review after a restore goes on as it was, with a full transit time from now.
+    if (to === 'resume') {
+      if (t.state !== 'committed' || !t.quarantined) throw refuse(409, 'Only a trip held for review after a restore can be resumed.', 'notQuarantined');
+      await this.atomic(async tx => {
+        const r = await this.c.transfers.updateOne({ _id: t._id, state: 'committed', quarantined: true }, { $set: { expiresAt: this.now() + TRANSIT_MS }, $unset: { quarantined: '' } }, this.w(tx));
+        if (!r.modifiedCount) throw refuse(409, 'This trip changed. Look at it again.', 'changed');
+        await this.c.audit.insertOne({ _id: await this.next('audit', tx), network: id, server: '', staffId: '', staffName: who, action: 'transfer.resume', detail: { transfer: t._id, steamId: t.steamId, reason }, at: this.now() }, this.w(tx));
+        tx.wakes.add(t.toServer);
+      });
+      const now = await this.transfer(t._id);
+      const c = t.kind !== 'vehicle' ? await this.character(t.network, t.steamId) : null;
+      return { transfer: { id: now._id, state: now.state, settledBy: now.settledBy, reason: now.reason }, character: c ? { steamId: c.steamId, name: c.name, state: c.state, home: c.home, transfer: c.transfer, updatedAt: iso(c.updatedAt) } : null };
+    }
     const home = to === 'source' ? t.fromServer : t.toServer;
     const character = t.kind !== 'vehicle';
     let state = null;
@@ -1084,6 +1103,38 @@ export class TravelStore {
     }
     this.reconciledAt = now;
     return { repaired, conflicts };
+  }
+
+  // After a restore the database is back in time: a trip that was committed at the backup may have landed since, and a
+  // game server keeps settled ids for only two minutes, so offered again it would be built twice. Run once after
+  // mongorestore and before the API starts (restore.ps1 does): every committed trip is held for review (no inbox
+  // offers it, no claim lands it), reserved trips lapse, every member is closed to new trips until staff open it, and
+  // the queue counter jumps past any cursor a game server saved before the restore.
+  async markRestored(actor = 'travel-admin') {
+    const now = this.now();
+    const who = clean(actor, 64) || 'Staff';
+    const held = await this.c.transfers.find({ state: 'committed', quarantined: { $ne: true } }, { projection: { _id: 1, network: 1 } }).toArray();
+    await this.c.transfers.updateMany({ state: 'committed', quarantined: { $ne: true } }, { $set: { quarantined: true, quarantinedAt: now } }, this.w(null));
+    let lapsed = 0;
+    for (const t of await this.c.transfers.find({ state: 'reserved' }, { projection: { _id: 1 } }).toArray()) {
+      if (await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'database restored' })) { await this.c.parts.deleteMany({ transfer: t._id }); lapsed++; }
+    }
+    const closed = await this.c.members.find({ open: true }, { projection: { _id: 1, network: 1 } }).toArray();
+    await this.c.members.updateMany({ open: true }, { $set: { open: false } }, this.w(null));
+    const counter = await this.c.counters.findOneAndUpdate({ _id: 'queue' }, { $inc: { seq: QUEUE_JUMP } }, this.w(null, { upsert: true, returnDocument: 'after' }));
+    for (const n of await this.c.networks.find({}, { projection: { _id: 1 } }).toArray()) {
+      await this.c.audit.insertOne({ _id: await this.next('audit'), network: n._id, server: '', staffId: '', staffName: who, action: 'restore', detail: { held: held.filter(t => t.network === n._id).map(t => t._id), closed: closed.filter(m => m.network === n._id).map(m => m._id) }, at: now }, this.w(null));
+    }
+    return { held: held.map(t => t._id), lapsed, closed: closed.map(m => m._id), queueCursor: counter.seq };
+  }
+  // Opens or closes one member, or all of a network's ('all'), to new trips.
+  async setOpen(id, server, open, actor = 'Staff') {
+    await this.netOrFail(id);
+    const filter = server === 'all' ? { network: id } : { _id: str(server), network: id };
+    const r = await this.c.members.updateMany(filter, { $set: { open: open === true } });
+    if (!r.matchedCount) throw refuse(404, 'That server is not in this network.', 'unknownServer');
+    await this.c.audit.insertOne({ _id: await this.next('audit'), network: id, server: '', staffId: '', staffName: clean(actor, 64) || 'Staff', action: 'member.open', detail: { server, open: open === true }, at: this.now() });
+    return this.network(id);
   }
 
   // --- in-game admin --------------------------------------------------------------------------------

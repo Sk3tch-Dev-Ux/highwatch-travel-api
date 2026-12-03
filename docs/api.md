@@ -42,7 +42,8 @@ is one log line with the route, the server's id, the code and the request id.
 Refusal codes: `notMember`, `notHome`, `transit`, `held`, `offline`, `closed`, `full`, `terje`, `lapsed`,
 `parts`, `length`, `claimed`, `notExpired`, `startServer`, `unknownServer`, `unknownRoute`, `routeClosed`,
 `cooldown`, `snapshot`, `upgrade`, `notReady`, `departed`, `noVehicles`, `adminOff`, `notYours`, `unknownAction`,
-`unknownCharacter`, `routes`, `vehicleOnly`, and from 1.5.0 `notLanded`, `gone`, `rebuilt`. A refusal may name a party
+`unknownCharacter`, `routes`, `vehicleOnly`, and from 1.5.0 `notLanded`, `gone`, `rebuilt`, `rateLimited` and
+`quarantined` (a trip held for review after a database restore: do not build it). A refusal may name a party
 member in `who`.
 
 The answers keep the keys the mod's answer classes have (`hw_travel_wire.c`): the mod reads each answer into a
@@ -142,6 +143,7 @@ query field is wrong. The codes:
 | `settled` | 409 | the trip has already settled |
 | `notCommitted` | 409 | a reserved trip cannot be settled to its destination |
 | `held` | 409 | staff hold the character: release it first |
+| `notQuarantined` | 409 | only a trip held after a restore can be resumed |
 | `unavailable` | 503 | the database did not answer; try again |
 
 ### Request ids
@@ -155,6 +157,7 @@ Keys, tokens and bodies are still never logged.
 | Route | Does |
 |---|---|
 | `GET /v1/overview` | everything the console's landing page shows, in one call: every registered server (with `network`, `""` when in none), and each network with its servers (with mod `version` and `beatAgeSec`), routes, character counts by state, held characters, held luggage still kept, live trips (`stuck` when committed and past the transit time, `lapsing` when a reservation is past its time), plus the doctor's results |
+| `POST /v1/shutdown` | a graceful stop: answers 202, finishes the requests in hand and the write queue, closes MongoDB and exits. Only from the API's own machine and never through a proxy (403); `scripts/windows/stop-api.ps1` uses it. |
 | `GET /v1/metrics` | Prometheus text (format 0.0.4): `travel_requests_total{route,outcome}`, `travel_request_seconds` (sum, count) and `_max` by route, `travel_refusals_total{route,code}`, `travel_trips_total{outcome}`, `travel_reconcile_repairs_total{kind}`, `travel_queue_depth`, `travel_inbox_waiters`, `travel_transactions`, and per network `travel_characters{state}`, `travel_live_transfers{state}`, `travel_stuck_transfers`, `travel_servers_online`. Labels never carry a Steam64, a name or a transfer id. |
 | `GET /v1/doctor` | the checks of `travel-admin doctor`, run inside the API: `{results: [{level, check, text}], failed}` |
 | `GET /v1/servers` | every server (never its key) |
@@ -171,7 +174,7 @@ Keys, tokens and bodies are still never logged.
 | `GET /v1/networks/:id/characters/:steam64` | one character (`character`, null when never seen), its ledger, trips and held items. A party vehicle the destination could not place is held under the group's vehicle id and shows on every member's record with `vehicle: true` and its `group`. |
 | `POST /v1/networks/:id/characters/:steam64` `{state: "held"\|"home", home?}` | holds it, releases it, or moves its home (never while its trip is live; a character left in transit on a trip that already settled may be moved) |
 | `POST /v1/networks/:id/send` `{steamId, to}` | a staff send: the home server runs the trip, with no route rules |
-| `POST /v1/networks/:id/transfers/:transfer/settle` `{to: "source"\|"destination", reason}` | settles a stuck trip by hand: `transfer` (id, state, settledBy, reason) and `character` after it. A reserved trip only goes to its source (`notCommitted`). A trip that already settled is refused (`settled`) unless its character still reads in transit on it, which puts the character where it settled. A held character is refused (`held`). The reason and `X-Travel-Staff` go in the audit (`transfer.settle`) and the ledger. |
+| `POST /v1/networks/:id/transfers/:transfer/settle` `{to: "source"\|"destination"\|"resume", reason}` | settles a stuck trip by hand: `transfer` (id, state, settledBy, reason) and `character` after it. A reserved trip only goes to its source (`notCommitted`). A trip that already settled is refused (`settled`) unless its character still reads in transit on it, which puts the character where it settled. A held character is refused (`held`). `resume` lets a trip held after a restore go on as it was, with a fresh transit time (`notQuarantined` for any other). The reason and `X-Travel-Staff` go in the audit (`transfer.settle`) and the ledger. |
 | `POST /v1/networks/:id/routes` `{...route}` | creates a route, or updates it when the body has its `id` |
 | `DELETE /v1/networks/:id/routes/:route` | removes it (`unknownRoute` when there is none) |
 | `GET /v1/networks/:id/audit?limit=&server=&staff=` | what the in-game admin panels changed, newest first; `server` and `staff` (a Steam64 or a name) narrow it |
