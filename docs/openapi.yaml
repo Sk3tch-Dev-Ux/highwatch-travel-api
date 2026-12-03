@@ -96,6 +96,20 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/ModAnswer' }
         '401': { $ref: '#/components/responses/ModError' }
+  /travel/ledger/page:
+    post:
+      tags: [mod]
+      summary: The whole ledger a page at a time, for a game server's start
+      description: >-
+        Body from (the steamId the page before ended on, or empty for the first page) and limit (1 to 2000, default
+        500). Answers cursor (the ledger's newest row when the page was read), changes [{steamId, state, home, to}] in
+        Steam64 order, next (the last steamId) and more. Keep the first page's cursor; after the last page ask the inbox
+        for ledgerAfter that cursor. From API 1.5.0; the inbox's unpaged ledgerAfter -1 still works for older mods.
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/Mod' }
+      responses:
+        '200': { $ref: '#/components/responses/ModAnswer' }
+        '401': { $ref: '#/components/responses/ModError' }
   /travel/quote:
     post:
       tags: [mod]

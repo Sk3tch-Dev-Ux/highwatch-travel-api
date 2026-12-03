@@ -43,6 +43,16 @@ export const BEAT_STALE_MS = 90000;
 // Long-poll: the inbox answers at once when it has something, else after this long.
 export const WAIT_MAX_MS = 20000;
 const QUEUE_KEEP_MS = 3600000;
+// The ledger rows one inbox answer carries after a cursor; the mod asks again from the cursor it is given.
+const LEDGER_TAIL_MAX = 2000;
+// A page of POST /travel/ledger/page.
+const LEDGER_PAGE = 500;
+const LEDGER_PAGE_MAX = 2000;
+// Retention (prune): settled trips and their parts after KEEP_TRANSFERS_MS; 0 keeps them for ever. The ledger is
+// never pruned.
+export const KEEP_TRANSFERS_MS = 180 * 86400000;
+const PRUNE_BATCH = 1000;
+const SETTLED = ['landed', 'returned', 'cancelled', 'lapsed'];
 const CHAT_CHARS = 256;
 const ROUTE_ID = /^[a-f0-9]{8}$/;
 const CLASS_NAME = /^[A-Za-z0-9_]{1,64}$/;
@@ -105,7 +115,9 @@ const charId = (network, steamId) => `${network}:${steamId}`;
 export class TravelStore {
   // `transactions`: 'auto' uses them when MongoDB can (a replica set or mongos); false never does (tests of the
   // standalone path). `client` is the MongoClient a transaction's session comes from.
-  constructor(db, { now = Date.now, client = null, transactions = 'auto', keepLandedMs = KEEP_LANDED_MS } = {}) {
+  constructor(db, { now = Date.now, client = null, transactions = 'auto', keepLandedMs = KEEP_LANDED_MS, keepTransfersMs = KEEP_TRANSFERS_MS, keepQueueMs = QUEUE_KEEP_MS } = {}) {
+    this.keepTransfersMs = keepTransfersMs;
+    this.keepQueueMs = keepQueueMs;
     this.db = db; this.now = now;
     this.keepLandedMs = keepLandedMs;
     this.client = client ?? db?.client ?? null;
@@ -191,6 +203,8 @@ export class TravelStore {
       c.transfers.createIndex({ toServer: 1, state: 1 }),
       c.transfers.createIndex({ fromServer: 1, state: 1, expiresAt: 1 }),
       c.transfers.createIndex({ state: 1, expiresAt: 1 }),
+      c.transfers.createIndex({ network: 1, steamId: 1, committedAt: -1 }),
+      c.transfers.createIndex({ state: 1, settledAt: 1 }),
       c.transfers.createIndex({ group: 1 }, { partialFilterExpression: { group: { $type: 'string' } } }),
       c.transfers.createIndex({ keptUntil: 1 }, { partialFilterExpression: { keptUntil: { $type: 'number' } } }),
       c.parts.createIndex({ transfer: 1, n: 1 }, { unique: true }),
@@ -345,7 +359,7 @@ export class TravelStore {
     for (const t of await this.c.transfers.find({ state: 'reserved', expiresAt: { $lt: now } }, { projection: { _id: 1 } }).toArray()) {
       if (await this.atomic(async tx => { if (!(await this.settleTransfer(t._id, 'reserved', { state: 'lapsed', reason: 'not committed in time' }, tx))) return false; await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx)); return true; })) this.bump('lapsed');
     }
-    await this.c.queue.deleteMany({ at: { $lt: now - QUEUE_KEEP_MS } });
+    await this.c.queue.deleteMany({ at: { $lt: now - this.keepQueueMs } });
     await this.pruneKept();
   }
   wake(server) { const set = this.waiters.get(server); if (!set) return; this.waiters.delete(server); for (const r of set) r(); }
@@ -414,12 +428,10 @@ export class TravelStore {
     const full = ledgerAfter < 0 || ledgerAfter > top;
     let changes, ledgerCursor = ledgerAfter;
     if (full) {
-      changes = [];
-      for (const ch of await this.c.characters.find({ network: m.network }).toArray()) {
-        let to = '';
-        if (ch.state === 'transit') to = (await this.c.transfers.findOne({ _id: ch.transfer }, { projection: { toServer: 1 } }))?.toServer ?? '';
-        changes.push({ steamId: ch.steamId, state: ch.state, home: ch.home, to });
-      }
+      // Unpaged, as mods before the paged route read it. The destinations of characters in transit in one read.
+      const all = await this.c.characters.find({ network: m.network }, { projection: { steamId: 1, state: 1, home: 1, transfer: 1 } }).toArray();
+      const to = await this.destinations(all);
+      changes = all.map(ch => ({ steamId: ch.steamId, state: ch.state, home: ch.home, to: to.get(ch.transfer) ?? '' }));
     } else {
       ({ changes, cursor: ledgerCursor } = await this.ledgerAfter(m.network, ledgerAfter));
     }
@@ -428,7 +440,7 @@ export class TravelStore {
   // Ledger rows after a cursor, in order, up to the first hole that may still fill (see LEDGER_GAP_MS). The cursor
   // answered is the last row given, so a game server never moves past a row it did not get.
   async ledgerAfter(network, after) {
-    const rows = await this.c.ledger.find({ network, seq: { $gt: after } }).sort({ seq: 1 }).toArray();
+    const rows = await this.c.ledger.find({ network, seq: { $gt: after } }).sort({ seq: 1 }).limit(LEDGER_TAIL_MAX).toArray();
     const changes = [];
     let cursor = after;
     for (const r of rows) {
@@ -437,6 +449,29 @@ export class TravelStore {
       cursor = r.seq;
     }
     return { changes, cursor };
+  }
+  // transfer id -> destination, for the characters in transit among `chars`.
+  async destinations(chars) {
+    const ids = chars.filter(c => c.state === 'transit' && c.transfer).map(c => c.transfer);
+    if (!ids.length) return new Map();
+    return new Map((await this.c.transfers.find({ _id: { $in: ids } }, { projection: { toServer: 1 } }).toArray()).map(t => [t._id, t.toServer]));
+  }
+  // POST /travel/ledger/page: the whole ledger a page at a time, for a game server's start. Characters in Steam64
+  // order after `from`. `cursor` is the ledger's newest row when the page was read: keep the cursor of the FIRST page,
+  // and after the last page ask the inbox for changes after it, which covers anything that changed while paging.
+  async ledgerPage(server, p) {
+    const m = await this.membership(server.id);
+    const from = str(p?.from);
+    if (from && !STEAM64.test(from) && !/^v[a-f0-9]{24}$/.test(from)) throw refuse(400, 'from is the steamId of the last row of the page before, or empty.', 'invalid', 'from');
+    const limit = p?.limit === undefined ? LEDGER_PAGE : Number(p.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > LEDGER_PAGE_MAX) throw refuse(400, `limit is 1 to ${LEDGER_PAGE_MAX}.`, 'invalid', 'limit');
+    const topDoc = await this.c.ledger.find({ network: m.network }, { projection: { seq: 1 } }).sort({ seq: -1 }).limit(1).next();
+    const filter = { network: m.network };
+    if (from) filter._id = { $gt: charId(m.network, from) };
+    const rows = await this.c.characters.find(filter, { projection: { steamId: 1, state: 1, home: 1, transfer: 1 } }).sort({ _id: 1 }).limit(limit + 1).toArray();
+    const page = rows.slice(0, limit);
+    const to = await this.destinations(page);
+    return { cursor: topDoc?.seq ?? 0, changes: page.map(ch => ({ steamId: ch.steamId, state: ch.state, home: ch.home, to: to.get(ch.transfer) ?? '' })), next: page.at(-1)?.steamId ?? '', more: rows.length > limit };
   }
   async inbox(server, p) {
     const first = await this.serial(() => this.inboxNow(server, p));
@@ -471,14 +506,21 @@ export class TravelStore {
   async quote(server, p) {
     const m = await this.membership(server.id);
     if (!STEAM64.test(str(p?.steamId))) throw refuse(400, 'Invalid Steam64.', 'invalid', 'steamId');
+    // The last departure is read once for every route on the board.
+    const last = await this.lastDeparture(m.network, p.steamId);
     const out = [];
-    for (const r of (await this.routes(m.network)).filter(x => x.from === server.id)) out.push({ id: r.id, cooldownLeftSec: Math.max(0, Math.ceil((await this.cooldownLeft(m.network, p.steamId, r)) / 1000)) });
+    for (const r of (await this.routes(m.network)).filter(x => x.from === server.id)) out.push({ id: r.id, cooldownLeftSec: Math.max(0, Math.ceil((await this.cooldownLeft(m.network, p.steamId, r, last)) / 1000)) });
     return { ok: true, routes: out };
   }
-  async cooldownLeft(network, steamId, route) {
+  // When the character last departed (a commit), by the {network, steamId, committedAt} index; 0 when never.
+  async lastDeparture(network, steamId) {
+    const last = await this.c.transfers.find({ network, steamId, committedAt: { $gt: 0 } }, { projection: { committedAt: 1 } }).sort({ committedAt: -1 }).limit(1).next();
+    return last?.committedAt ?? 0;
+  }
+  async cooldownLeft(network, steamId, route, last = undefined) {
     if (!route?.cooldownMin) return 0;
-    const last = await this.c.transfers.find({ network, steamId, committedAt: { $ne: null } }).sort({ committedAt: -1 }).limit(1).next();
-    return last ? last.committedAt + route.cooldownMin * 60000 - this.now() : 0;
+    const at = last === undefined ? await this.lastDeparture(network, steamId) : last;
+    return at ? at + route.cooldownMin * 60000 - this.now() : 0;
   }
   // First sight of a character with no record: it lives where it first played, unless the network names a start server.
   async claimHome(server, p) {
@@ -1103,6 +1145,30 @@ export class TravelStore {
     }
     this.reconciledAt = now;
     return { repaired, conflicts };
+  }
+
+  // Retention, run at start and every hour: settled trips older than keepTransfersMs go, with their parts, unless a
+  // character still points at one or its kept copy is still in time. Parts left behind by a trip that settled or is
+  // gone go too. Live trips, held trips and the ledger are never pruned. Chat and sends go after keepQueueMs (sweep).
+  async prune() {
+    const now = this.now();
+    let transfers = 0, parts = 0;
+    if (this.keepTransfersMs > 0) {
+      const old = await this.c.transfers.find({ state: { $in: SETTLED }, settledAt: { $lt: now - this.keepTransfersMs }, keptUntil: { $exists: false } }, { projection: { _id: 1 } }).limit(PRUNE_BATCH).toArray();
+      const ids = old.map(t => t._id);
+      const pointed = new Set(ids.length ? (await this.c.characters.find({ transfer: { $in: ids } }, { projection: { transfer: 1 } }).toArray()).map(c => c.transfer) : []);
+      const gone = ids.filter(id => !pointed.has(id));
+      if (gone.length) {
+        parts += (await this.c.parts.deleteMany({ transfer: { $in: gone } })).deletedCount;
+        transfers += (await this.c.transfers.deleteMany({ _id: { $in: gone }, state: { $in: SETTLED } })).deletedCount;
+      }
+    }
+    for (const id of (await this.c.parts.distinct('transfer')).slice(0, PRUNE_BATCH)) {
+      const t = await this.c.transfers.findOne({ _id: id }, { projection: { state: 1, keptUntil: 1 } });
+      if (t && (LIVE.includes(t.state) || Number.isFinite(t.keptUntil))) continue;
+      parts += (await this.c.parts.deleteMany({ transfer: id })).deletedCount;
+    }
+    return { transfers, parts };
   }
 
   // After a restore the database is back in time: a trip that was committed at the backup may have landed since, and a

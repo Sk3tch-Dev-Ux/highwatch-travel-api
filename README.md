@@ -201,6 +201,12 @@ The database is the only copy of the ledger and of every character in transit. B
 [docs/mongodb-setup.md, Backups](docs/mongodb-setup.md#backups). On Windows, `scripts\windows\backup.ps1` and
 `restore.ps1` do it, and `install.ps1 -RegisterBackup` runs the backup at 04:00 every night.
 
+### Retention
+
+The API deletes settled trips and their snapshot parts after 180 days (`TRAVEL_KEEP_TRANSFERS_DAYS`, 0 keeps them),
+checked at start and every hour, and chat and staff sends after an hour (`TRAVEL_KEEP_QUEUE_HOURS`). A trip still on
+its way, one held after a restore, and the ledger are never deleted.
+
 ### After a restore
 
 A restore takes the database back to the backup. A trip that was on its way then may have landed since, but reads as

@@ -23,6 +23,7 @@ is one log line with the route, the server's id, the code and the request id.
 | `POST /travel/beat` | players `[{steamId, name}]`, maxPlayers, world, terje, version | the network, its servers, everyone online, its routes |
 | `POST /travel/inbox` | after, ledgerAfter (-1 asks for the whole ledger), wait (ms, at most 20000), seen (transfer ids already held) | arrivals, returns, queue (chat, send), ledger changes, cursors |
 | `POST /travel/ledger` | steamId | where the character lives: state, home, transfer. One read, outside the write queue, so it is cheap to ask before acting on a `claimed` answer or a mirror that may be stale. |
+| `POST /travel/ledger/page` | from (the steamId the page before ended on, `""` for the first), limit (1 to 2000, default 500) | API 1.5.0, for a game server's start: cursor (the ledger's newest row when read), changes `[{steamId, state, home, to}]` in Steam64 order, next, more. Keep the FIRST page's cursor and, after the last page, ask the inbox for `ledgerAfter` that cursor. The inbox's unpaged `ledgerAfter: -1` still answers for older mods. |
 | `POST /travel/quote` | steamId | seconds left on each route's cooldown from this server |
 | `POST /travel/home` | steamId, name | claims a never-seen character for this server (or `startServer`) |
 | `POST /travel/chat` | steamId, name, text | queues the line for every other server in the network |
@@ -101,7 +102,9 @@ audit keeps the calling server's id beside it (`staffFrom`), and the ledger reas
 | A committed trip waits for the destination | 15 minutes; after that the source may take the character back |
 | A server whose last beat is older than this is offline | 90 seconds |
 | An empty inbox is held at most | 20 seconds (the mod asks for 8: DayZ's RestApi times reads out at 10) |
-| Queued chat and sends are kept | 1 hour |
+| Queued chat and sends are kept | 1 hour (`TRAVEL_KEEP_QUEUE_HOURS`, 1 to 168) |
+| Ledger rows one inbox answer carries after a cursor | 2000; the next answer goes on from the cursor it gave |
+| Settled trips (and their parts) are kept | 180 days (`TRAVEL_KEEP_TRANSFERS_DAYS`; 0 for ever). Live and held trips and the ledger are never pruned. |
 | A settled trip's snapshot is kept for the winner of its claim (`kept`) | 24 hours (`TRAVEL_KEEP_LANDED_HOURS`, 0 to 168; 0 deletes it at land) |
 
 ## The owner: `/v1/...`

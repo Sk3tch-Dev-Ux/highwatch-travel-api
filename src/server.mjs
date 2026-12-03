@@ -87,6 +87,8 @@ export const ROUTES = [
   mod('/travel/inbox', ({ store }, srv, p) => store.inbox(srv, p), { serial: false }),
   // One character's row. A read of one document, so it does not wait in the write queue.
   mod('/travel/ledger', ({ store }, srv, p) => store.ledgerOf(srv, p), { serial: false }),
+  // The whole ledger a page at a time, for a game server's start (mods from 0.9). Reads only.
+  mod('/travel/ledger/page', ({ store }, srv, p) => store.ledgerPage(srv, p), { serial: false }),
   mod('/travel/quote', ({ store }, srv, p) => store.quote(srv, p)),
   mod('/travel/home', ({ store }, srv, p) => store.claimHome(srv, p)),
   mod('/travel/chat', ({ store }, srv, p) => store.chat(srv, p)),
@@ -144,7 +146,7 @@ export async function createApi(config, { now = Date.now, log = console.error, c
   const client = given ?? new MongoClient(config.mongoUrl, { serverSelectionTimeoutMS: 10000, appName: 'highwatch-travel-api' });
   if (!given) await client.connect();
   const db = client.db(config.dbName);
-  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto', ...(Number.isFinite(config.keepLandedMs) ? { keepLandedMs: config.keepLandedMs } : {}) }).init();
+  const store = await new TravelStore(db, { now, client, transactions: config.transactions === false ? false : 'auto', ...(Number.isFinite(config.keepLandedMs) ? { keepLandedMs: config.keepLandedMs } : {}), ...(Number.isFinite(config.keepTransfersMs) ? { keepTransfersMs: config.keepTransfersMs } : {}), ...(Number.isFinite(config.keepQueueMs) ? { keepQueueMs: config.keepQueueMs } : {}) }).init();
   const consoleOn = config.console !== false;
   const logLine = fields => log(JSON.stringify({ at: iso(Date.now()), ...fields }));
 
@@ -364,9 +366,21 @@ export async function createApi(config, { now = Date.now, log = console.error, c
   const reconcileTimer = reconcileMs > 0 ? setInterval(reconcile, reconcileMs) : null;
   if (reconcileTimer?.unref) reconcileTimer.unref();
 
+  // Retention: at start, then every hour. One log line when it removed something.
+  const prune = async () => {
+    try {
+      const out = await store.serial(() => store.prune());
+      if (out.transfers || out.parts) logLine({ msg: 'Pruned old trips.', ...out });
+      return out;
+    } catch (error) { logLine({ msg: 'Pruning could not run.', error: error?.name ?? 'Error' }); return null; }
+  };
+  await prune();
+  const pruneTimer = setInterval(prune, 3600000);
+  if (pruneTimer.unref) pruneTimer.unref();
+
   let closing = null;
   return {
-    reconcile, metrics,
+    reconcile, prune, metrics,
     server, store, db, client, version: VERSION,
     listen: (port = config.port, host = config.host) => new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -376,6 +390,7 @@ export async function createApi(config, { now = Date.now, log = console.error, c
       if (closing) return closing;
       closing = (async () => {
         if (reconcileTimer) clearInterval(reconcileTimer);
+        clearInterval(pruneTimer);
         store.closeWaiters();
         await new Promise(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
         await store.tail.catch(() => {});

@@ -34,5 +34,9 @@ export function readConfig(env = process.env, { requireToken = true } = {}) {
     return n;
   };
   const limits = { perSecond: whole('TRAVEL_RATE_PER_SECOND', 20, 10000), burst: whole('TRAVEL_RATE_BURST', 400, 100000), chatPerMinute: whole('TRAVEL_CHAT_PER_MINUTE', 60, 10000), newPerHour: whole('TRAVEL_NEW_CHARACTERS_PER_HOUR', 1000, 1000000) };
-  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000, limits };
+  // Retention: settled trips are kept this many days (0 for ever); chat and staff sends wait this many hours.
+  const keepTransfersDays = whole('TRAVEL_KEEP_TRANSFERS_DAYS', 180, 3650);
+  const keepQueueHours = whole('TRAVEL_KEEP_QUEUE_HOURS', 1, 168);
+  if (!keepQueueHours) throw new Error('TRAVEL_KEEP_QUEUE_HOURS must be a whole number from 1 to 168.');
+  return { mongoUrl, dbName, adminToken, host, port, trustProxy, console: consoleOn, keepLandedMs: keepHours * 3600000, limits, keepTransfersMs: keepTransfersDays * 86400000, keepQueueMs: keepQueueHours * 3600000 };
 }
