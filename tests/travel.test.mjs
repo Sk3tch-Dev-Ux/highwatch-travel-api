@@ -81,7 +81,8 @@ test('a character moves once, the second claim is refused, and the ledger follow
   const again = await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {});
   assert.equal(again.body.code, 'claimed');
   assert.equal(again.body.who, b.id, 'a repeated claim names the server that won it: this one');
-  assert.equal((await fetch(f.base + arrival.path)).status, 404, 'a landed snapshot is gone');
+  // For crash repair the winner's own path answers the same text for a day (API 1.5.0; tests/kept.test.mjs).
+  assert.equal(await (await fetch(f.base + arrival.path)).text(), trip.text, 'kept for the winner');
   const ledger = await f.mod(b.key, '/travel/ledger', { steamId: GHOST });
   assert.equal(ledger.body.state, 'home'); assert.equal(ledger.body.home, b.id);
   assert.equal((await f.mod(a.key, '/travel/transfers', { steamId: GHOST, to: b.id })).body.code, 'notHome', 'A no longer holds Ghost');

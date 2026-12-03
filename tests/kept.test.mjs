@@ -33,7 +33,8 @@ test('the winner of a claim reads its kept copy for a day, rebuilds from it once
   assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/kept`)).body.code, 'notLanded');
   const arrival = (await f.mod(b.key, '/travel/inbox', { wait: 0 })).body.arrivals[0];
   assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/land`, {})).body.ok, true);
-  assert.equal((await fetch(f.base + arrival.path)).status, 404, 'the arrival token is spent');
+  // The winner's own token keeps answering the same text; the source's is spent.
+  assert.equal(await (await fetch(f.base + arrival.path)).text(), trip.text, 'the arrival path still answers the winner');
 
   // The source did not win: refused, and told who did.
   const other = (await f.mod(a.key, `/travel/transfers/${trip.id}/kept`)).body;
@@ -45,6 +46,7 @@ test('the winner of a claim reads its kept copy for a day, rebuilds from it once
   assert.equal(kept.state, 'landed'); assert.equal(kept.home, b.id); assert.equal(kept.steamId, GHOST);
   assert.equal(kept.length, Buffer.byteLength(trip.text, 'utf8'));
   assert.equal(Date.parse(kept.expiresAt), f.clock.now + KEEP_LANDED_MS);
+  assert.equal(kept.path, arrival.path, 'kept answers the path the destination already holds');
   const got = await fetch(f.base + kept.path);
   assert.equal(got.status, 200); assert.equal(await got.text(), trip.text);
   assert.equal((await fetch(f.base + kept.path.replace(/[A-Za-z0-9_-]{43}$/, 'y'.repeat(43)))).status, 404);
@@ -77,6 +79,8 @@ test('a trip the source took back is kept for the source', async t => {
   const kept = (await f.mod(a.key, `/travel/transfers/${trip.id}/kept`)).body;
   assert.equal(kept.state, 'returned'); assert.equal(kept.home, a.id);
   assert.equal(await (await fetch(f.base + kept.path)).text(), trip.text);
+  const arrival = (await f.api.store.transfer(trip.id));
+  assert.equal((await fetch(`${f.base}/travel/snapshot/${trip.id}/${arrival.destToken}`)).status, 404, 'the destination lost: its token is spent');
   assert.equal((await f.mod(b.key, `/travel/transfers/${trip.id}/kept`)).body.who, a.id);
 });
 

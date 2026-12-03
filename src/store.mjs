@@ -743,8 +743,9 @@ export class TravelStore {
   async snapshot(id, tok) {
     const t = await this.transfer(id);
     if (!TOKEN.test(str(tok))) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
-    // A settled trip's kept copy, by the token only `kept` hands to the server that won the claim.
-    if (this.keptLive(t)) { if (tok === t.keepToken) return this.joined(t._id); throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot'); }
+    // A settled trip's kept copy answers the winning side's own token only: the destination's for an arrival, the
+    // source's for a return. The other side's token is spent.
+    if (this.keptLive(t)) { if (tok === this.winnerToken(t)) return this.joined(t._id); throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot'); }
     if (t.state !== 'committed') throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
     const dest = tok === t.destToken, back = tok === t.backToken && t.expiresAt < this.now();
     if (!dest && !back) throw refuse(404, 'Unknown snapshot.', 'unknownSnapshot');
@@ -753,10 +754,12 @@ export class TravelStore {
 
   // --- crash repair: the kept copy of a landed snapshot -----------------------------------------------------------
   // A land keeps its snapshot for keepLandedMs (a day by default) instead of deleting it. Only the server that won the
-  // claim can read it, and only to repair an arrival a crash lost before the game saved it. The answer keys are the
-  // ones HwTravelStepReply already has, so a mod reads them with the class it has.
-  keepFields() { return this.keepLandedMs > 0 ? { keptUntil: this.now() + this.keepLandedMs, keepToken: token() } : {}; }
-  keptLive(t) { return (t.state === 'landed' || t.state === 'returned') && Number.isFinite(t.keptUntil) && t.keptUntil > this.now() && TOKEN.test(str(t.keepToken)); }
+  // claim can read it, with the token it already holds (GET /travel/snapshot/:id/:token answers the same text as
+  // before the claim), and only to repair an arrival a crash lost before the game saved it. `kept` answers that same
+  // path again, with keys HwTravelStepReply already has, for a server that lost the path too.
+  keepFields() { return this.keepLandedMs > 0 ? { keptUntil: this.now() + this.keepLandedMs } : {}; }
+  winnerToken(t) { return t.state === 'landed' ? t.destToken : t.backToken; }
+  keptLive(t) { return (t.state === 'landed' || t.state === 'returned') && Number.isFinite(t.keptUntil) && t.keptUntil > this.now() && TOKEN.test(str(this.winnerToken(t))); }
   async keptFor(server, id) {
     const t = await this.transfer(id);
     if (t.state === 'reserved' || t.state === 'committed') throw failure(409, 'This trip has not landed yet.', 'notLanded');
@@ -767,7 +770,7 @@ export class TravelStore {
   // POST /travel/transfers/:id/kept: where to download the kept copy (GET path), its length and sha256.
   async kept(server, id) {
     const t = await this.keptFor(server, id);
-    return { transferId: t._id, steamId: t.steamId, state: t.state, home: t.settledBy, path: `/travel/snapshot/${t._id}/${t.keepToken}`, length: t.length, sha256: t.sha256, expiresAt: iso(t.keptUntil) };
+    return { transferId: t._id, steamId: t.steamId, state: t.state, home: t.settledBy, path: `/travel/snapshot/${t._id}/${this.winnerToken(t)}`, length: t.length, sha256: t.sha256, expiresAt: iso(t.keptUntil) };
   }
   // POST /travel/transfers/:id/rebuild {attempt}: the one repair build of a kept copy, recorded once. The same attempt
   // id answers ok again (a lost answer is safe to repeat); another one answers `rebuilt`, so a crash loop never builds a
@@ -788,7 +791,7 @@ export class TravelStore {
     const now = this.now();
     for (const t of await this.c.transfers.find({ keptUntil: { $lt: now } }, { projection: { _id: 1 } }).limit(500).toArray()) {
       await this.c.parts.deleteMany({ transfer: t._id });
-      await this.c.transfers.updateOne({ _id: t._id }, { $unset: { keptUntil: '', keepToken: '' } });
+      await this.c.transfers.updateOne({ _id: t._id }, { $unset: { keptUntil: '' } });
     }
   }
   // The source asks to take an unclaimed character back. Gives it the download path for its own snapshot.
