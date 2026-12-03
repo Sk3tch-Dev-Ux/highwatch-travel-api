@@ -17,6 +17,10 @@ The API still starts on a standalone server. It then says at start that transact
 written, at start and every minute. That works, but a game server can see the half-written state for up to a
 minute. Use a replica set for a live network.
 
+Either way, every write that decides where a character is (a claim, a commit, a settle, a ledger row) waits until
+MongoDB has written it to its journal, and on a replica set until a majority has it. An answer the API gave a game
+server then survives a mongod crash or a power cut.
+
 MongoDB Atlas (hosted) is always a replica set. Keep the database near the API: every request makes several
 database round trips in turn, so a database in another region slows every trip.
 

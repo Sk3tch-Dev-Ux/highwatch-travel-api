@@ -145,6 +145,11 @@ export class TravelStore {
   flush(tx) { for (const s of tx.wakes) this.wake(s); tx.wakes.clear(); }
   // Options for one operation that is part of `tx`.
   o(tx, extra = {}) { return tx?.session ? { ...extra, session: tx.session } : extra; }
+  // The same for a write that decides where a character is (a claim, a commit, a settle, a ledger row): outside a
+  // transaction it waits for the journal, and on a replica set for a majority, so an acknowledged land survives a
+  // mongod crash or a power cut. Inside a transaction the commit carries that write concern (atomic).
+  w(tx, extra = {}) { return tx?.session ? { ...extra, session: tx.session } : { ...extra, writeConcern: this.durable() }; }
+  durable() { return this.replicaSet ? { w: 'majority', j: true } : { w: 1, j: true }; }
 
   async init() {
     const { c } = this;
@@ -174,7 +179,7 @@ export class TravelStore {
     return this;
   }
 
-  async next(name, tx = null) { const d = await this.c.counters.findOneAndUpdate({ _id: name }, { $inc: { seq: 1 } }, this.o(tx, { upsert: true, returnDocument: 'after' })); return d.seq; }
+  async next(name, tx = null) { const d = await this.c.counters.findOneAndUpdate({ _id: name }, { $inc: { seq: 1 } }, this.w(tx, { upsert: true, returnDocument: 'after' })); return d.seq; }
 
   // --- servers and their keys -------------------------------------------------------------------------
   // A server key is shown once, when the server is added or its key rotated. Only its SHA-256 is stored.
@@ -279,7 +284,7 @@ export class TravelStore {
     const update = { $set: set };
     if (name) set.name = name;
     else if (!expect) update.$setOnInsert = { name: '' };
-    const r = await this.c.characters.updateOne({ ...(expect ?? {}), _id: charId(network, steamId) }, update, this.o(tx, { upsert: !expect }));
+    const r = await this.c.characters.updateOne({ ...(expect ?? {}), _id: charId(network, steamId) }, update, this.w(tx, { upsert: !expect }));
     if (expect && !r.matchedCount) return false;
     await this.appendLedger(network, steamId, state, home, toServer, reason, at, tx);
     return true;
@@ -287,7 +292,7 @@ export class TravelStore {
   // One ledger row. Every member mirrors the ledger, so each one is woken with the change.
   async appendLedger(network, steamId, state, home, toServer, reason, at, tx = null) {
     const seq = await this.next(`ledger:${network}`, tx);
-    await this.c.ledger.insertOne({ _id: `${network}:${seq}`, network, seq, steamId, state, home, toServer, reason, at }, this.o(tx));
+    await this.c.ledger.insertOne({ _id: `${network}:${seq}`, network, seq, steamId, state, home, toServer, reason, at }, this.w(tx));
     const members = (await this.c.members.find({ network }, this.o(tx, { projection: { _id: 1 } })).toArray()).map(r => r._id);
     if (tx) for (const id of members) tx.wakes.add(id); else for (const id of members) this.wake(id);
   }
@@ -298,7 +303,7 @@ export class TravelStore {
     return t;
   }
   async settleTransfer(id, fromState, set, tx = null) {
-    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '' } }, this.o(tx));
+    const r = await this.c.transfers.updateOne({ _id: id, state: fromState }, { $set: { ...set, settledAt: this.now() }, $unset: { live: '' } }, this.w(tx));
     return r.modifiedCount === 1;
   }
   // Reservations past their time lapse; committed transfers nobody claimed only become reclaimable (the ledger keeps
@@ -494,7 +499,7 @@ export class TravelStore {
     const expiresAt = now + RESERVE_MS;
     const ok = await this.atomic(async tx => {
       for (const t of all) {
-        const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { expiresAt } }, this.o(tx));
+        const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { expiresAt } }, this.w(tx));
         if (!r.modifiedCount && !r.matchedCount) return false;
         await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
       }
@@ -545,7 +550,7 @@ export class TravelStore {
     const now = this.now();
     try {
       // `live` and the unique partial index allow one reserved or committed trip per character, across processes too.
-      await this.c.transfers.insertOne({ _id: id, network: m.network, steamId, name, fromServer: server.id, toServer: dest._id, state: 'reserved', live: true, createdAt: now, committedAt: null, expiresAt: now + RESERVE_MS, settledAt: null, settledBy: '', parts: 0, length: 0, sha256: '', destToken: '', backToken: '', reason: '', route, kind, group, groupReady: false }, this.o(tx));
+      await this.c.transfers.insertOne({ _id: id, network: m.network, steamId, name, fromServer: server.id, toServer: dest._id, state: 'reserved', live: true, createdAt: now, committedAt: null, expiresAt: now + RESERVE_MS, settledAt: null, settledBy: '', parts: 0, length: 0, sha256: '', destToken: '', backToken: '', reason: '', route, kind, group, groupReady: false }, this.w(tx));
     } catch (error) {
       if (error?.code === 11000) throw failure(409, 'This character is already travelling.', 'transit', steamId);
       throw error;
@@ -650,13 +655,13 @@ export class TravelStore {
     const now = this.now();
     const sha256 = createHash('sha256').update(text).digest('hex');
     const groupReady = await this.atomic(async tx => {
-      const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { state: 'committed', committedAt: now, expiresAt: now + TRANSIT_MS, parts: parts.length, length: bytes, sha256, destToken: token(), backToken: token() } }, this.o(tx));
+      const r = await this.c.transfers.updateOne({ _id: t._id, state: 'reserved' }, { $set: { state: 'committed', committedAt: now, expiresAt: now + TRANSIT_MS, parts: parts.length, length: bytes, sha256, destToken: token(), backToken: token() } }, this.w(tx));
       if (r.modifiedCount !== 1) throw refuse(409, 'This transfer changed while committing.', 'changed');
       if (!vehicle) await this.setCharacter(t.network, t.steamId, t.name, 'transit', server.id, t._id, 'departed', t.toServer, tx);
       // A party is shown to the destination only when every transfer in it is committed, and together.
       let ready = !t.group;
       if (t.group && !(await this.c.transfers.countDocuments({ group: t.group, state: { $ne: 'committed' } }, this.o(tx)))) {
-        await this.c.transfers.updateMany({ group: t.group }, { $set: { groupReady: true } }, this.o(tx));
+        await this.c.transfers.updateMany({ group: t.group }, { $set: { groupReady: true } }, this.w(tx));
         ready = true;
       }
       if (ready) tx.wakes.add(t.toServer);
@@ -701,7 +706,7 @@ export class TravelStore {
       if (!(await this.settleTransfer(t._id, 'committed', { state: asReturn ? 'returned' : 'landed', settledBy: server.id }, tx))) return false;
       if (t.kind !== 'vehicle') await this.setCharacter(t.network, t.steamId, t.name, 'home', server.id, '', asReturn ? 'returned' : 'arrived', '', tx);
       await this.c.parts.deleteMany({ transfer: t._id }, this.o(tx));
-      for (const [className, count] of held) await this.c.held.insertOne({ _id: await this.next('held', tx), network: t.network, steamId: t.steamId, transfer: t._id, server: server.id, className, count, at: this.now(), releasedAt: null }, this.o(tx));
+      for (const [className, count] of held) await this.c.held.insertOne({ _id: await this.next('held', tx), network: t.network, steamId: t.steamId, transfer: t._id, server: server.id, className, count, at: this.now(), releasedAt: null }, this.w(tx));
       return true;
     });
     // A claim that lost says who won it (`who`): a server whose first claim answer was lost asks again and must
@@ -894,7 +899,7 @@ export class TravelStore {
       }
       // The character goes where the trip settled, from wherever a half-written trip left it.
       if (character) await this.setCharacter(t.network, t.steamId, t.name, 'home', home, '', `${to === 'source' ? 'returned' : 'arrived'}, ${note}`, '', tx);
-      await this.c.audit.insertOne({ _id: await this.next('audit', tx), network: id, server: '', staffId: '', staffName: who, action: 'transfer.settle', detail: { transfer: t._id, steamId: t.steamId, to, home, was: t.state, reason }, at: this.now() }, this.o(tx));
+      await this.c.audit.insertOne({ _id: await this.next('audit', tx), network: id, server: '', staffId: '', staffName: who, action: 'transfer.settle', detail: { transfer: t._id, steamId: t.steamId, to, home, was: t.state, reason }, at: this.now() }, this.w(tx));
       tx.wakes.add(t.fromServer); tx.wakes.add(t.toServer);
     });
     const now = await this.transfer(t._id);
@@ -938,7 +943,7 @@ export class TravelStore {
       const groups = await this.c.transfers.distinct('group', { network, state: 'committed', groupReady: false, group: { $type: 'string' }, committedAt: { $lt: before } });
       for (const group of groups.slice(0, RECONCILE_BATCH)) {
         if (await this.c.transfers.countDocuments({ group, state: { $ne: 'committed' } })) continue;
-        const r = await this.c.transfers.updateMany({ group, state: 'committed', groupReady: false }, { $set: { groupReady: true } });
+        const r = await this.c.transfers.updateMany({ group, state: 'committed', groupReady: false }, { $set: { groupReady: true } }, this.w(null));
         if (r.modifiedCount) {
           const t = await this.c.transfers.findOne({ group }, { projection: { toServer: 1 } });
           if (t) this.wake(t.toServer);
